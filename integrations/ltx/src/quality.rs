@@ -3,6 +3,7 @@ use crate::{
     inference,
     weights::{self, Result},
 };
+use aster_core::{mp4, video::VideoSpec};
 use candle_core::Device;
 use candle_video::utils::deterministic_rng::Pcg32;
 use std::{fs::OpenOptions, io::Write, path::Path, process::Command, time::Instant};
@@ -70,26 +71,82 @@ impl Profile {
     }
 }
 
+pub struct Options<'a> {
+    pub seed: u64,
+    pub image: Option<&'a Path>,
+    pub export: mp4::ExportOptions,
+}
+
 pub fn generate(
     prompt: &str,
     models: &Path,
     output: &Path,
     ffmpeg: &Path,
     profile: &str,
-    seed: u64,
-    image: Option<&Path>,
+    options: Options<'_>,
 ) -> Result<()> {
+    let Options {
+        seed,
+        image,
+        export,
+    } = options;
+    let experiment = |name: &str| -> Result<bool> {
+        match std::env::var(name).as_deref() {
+            Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
+            Ok("1") => Ok(true),
+            _ => Err(format!("{name} must be 0 or 1").into()),
+        }
+    };
+    let grouped_timesteps = experiment("ASTER_EXPERIMENT_GROUPED_TIMESTEPS")?;
+    let fused_softmax = experiment("ASTER_EXPERIMENT_FUSED_SELF_SOFTMAX")?;
+    let stream_tiles = experiment("ASTER_EXPERIMENT_VAE_STREAM_TILES")?;
+    let uncached_verify = experiment("ASTER_EXPERIMENT_UNCACHED_VERIFY")?;
+    let probe_h2d = experiment("ASTER_EXPERIMENT_PROBE_H2D")?;
+    let reuse_stg_prefix = experiment("ASTER_EXPERIMENT_STG_PREFIX")?;
+    let layerwise_guidance = experiment("ASTER_EXPERIMENT_LAYERWISE_GUIDANCE")?;
+    if (reuse_stg_prefix || layerwise_guidance) && profile != "reference13b-multiscale-2s" {
+        return Err("guidance experiments require reference13b-multiscale-2s".into());
+    }
+    if fused_softmax && !cfg!(feature = "teacher-cuda") {
+        return Err("fused self-attention softmax requires a teacher-cuda build".into());
+    }
+    let reference_2b = image.is_some() && !profile.starts_with("reference13b");
+    if probe_h2d
+        && (!cfg!(all(windows, feature = "cuda")) || !reference_2b || !weights::streaming()?)
+    {
+        return Err("transfer probe requires Windows, CUDA and streamed 2B image-to-video".into());
+    }
+    if uncached_verify && (!cfg!(windows) || !reference_2b) {
+        return Err(
+            "uncached verification experiment requires Windows and 2B image-to-video".into(),
+        );
+    }
+    if (grouped_timesteps || fused_softmax) && !reference_2b {
+        return Err("timestep and self-attention experiments require 2B image-to-video".into());
+    }
+    let temporal_tiling = !profile.ends_with("-fullvae");
+    if stream_tiles && (!reference_2b || temporal_tiling || !weights::streaming()?) {
+        return Err("VAE tile streaming experiment requires 2B image-to-video, a fullvae profile and stream mode".into());
+    }
     if profile == "reference13b-multiscale-2s" {
         return crate::reference::multiscale::generate(
             prompt,
             models,
             output,
             ffmpeg,
-            seed,
-            image.ok_or("reference image required")?,
+            Options {
+                seed,
+                image,
+                export,
+            },
+            reuse_stg_prefix,
+            layerwise_guidance,
         );
     }
-    let p = Profile::named(profile)?;
+    let mut p = Profile::named(profile)?;
+    if export.is_portrait() {
+        std::mem::swap(&mut p.width, &mut p.height);
+    }
     let dev = profile == "reference13b-704-fullvae";
     if dev && !weights::streaming()? {
         return Err("13B requires ASTER_WEIGHT_MODE=stream".into());
@@ -126,6 +183,14 @@ pub fn generate(
     } else {
         (25, 25, 512)
     };
+    let spec = VideoSpec {
+        width: p.width,
+        height: p.height,
+        frames: output_frames,
+        fps_num: 24,
+        fps_den: 1,
+    };
+    let output_spec = export.output_spec(spec)?;
     aster_core::planner::validate_prompt(prompt)?;
     if profile.starts_with("text") && image.is_some() {
         return Err("text-only profile cannot use an image".into());
@@ -156,7 +221,11 @@ pub fn generate(
         return Err("cannot verify available GPU memory".into());
     }
     let free: u64 = std::str::from_utf8(&free.stdout)?.trim().parse()?;
-    let required = if p.width > 384 { 10240 } else { 7168 };
+    let required = if p.width.max(p.height) > 384 {
+        10240
+    } else {
+        7168
+    };
     if free < required {
         return Err(format!(
             "quality profile requires {required}MiB free headroom; observed {free}"
@@ -167,12 +236,27 @@ pub fn generate(
         .write(true)
         .create_new(true)
         .open(output.with_extension("params.txt"))?;
+    writeln!(record, "grouped_timesteps={grouped_timesteps}")?;
+    writeln!(
+        record,
+        "fused_self_softmax={fused_softmax}\nvae_stream_tiles={stream_tiles}"
+    )?;
+    writeln!(
+        record,
+        "uncached_verify={uncached_verify}\nprobe_h2d={probe_h2d}"
+    )?;
+    if let Some((path, scale)) = crate::lora::request() {
+        writeln!(
+            record,
+            "lora_target=see_adapter_tensor_keys\nlora_file={path:?}\nlora_scale={scale}"
+        )?;
+    }
     writeln!(
         record,
         "status=planned\nprofile={profile}\nprompt={prompt:?}\nseed={seed}\nrng=PCG32-stream1442695040888963407-not-torch-generator\nmodel={name}\nmodel_sha256={hash}\ntext_encoder=t5-v1_1-xxl-encoder-Q5_K_M.gguf\ntext_encoder_sha256=b51cbb10b1a7aac6dd1c3b62f0ed908bfd06e0b42d2f3577d43e061361f51dae\ntext_max_tokens={}\nwidth={}\nheight={}\nframes={output_frames}\nmodel_frames={model_frames}\nfps=24\nprecision_dit_vae=BF16\nprecision_scheduler=F32\nweight_quantization=none-for-DiT-VAE,T5-Q5_K_M\nsigmas={sigmas},terminal0\nscheduler=FlowMatchEuler-explicit-sigmas-no-terminal-stretch\nsteps={steps}\nCFG=1\nSTG=0\nstochastic_sampling=false\nnegative_prompt=unused-CFG1\ndecode_timestep=0.05\ndecode_noise_scale=0.025\nnoise_before_denormalization={}\nvae=checkpoint-bundled-per-channel-normalization\nvae_spatial_tile={tile}\nvae_temporal_tile=16-stride8\nvae_slicing=true\npasses=1\nlearned_upscaler=false\nprompt_enhancement=false\ninitial_free_gpu_mib={free}\ntelemetry=sampled-device-wide-stdout-log\n",
         p.text_tokens, p.width, p.height, p.normalized_noise
     )?;
-    let _monitor = crate::telemetry::Monitor::start();
+    let monitor = crate::telemetry::Monitor::start();
     writeln!(
         record,
         "weight_mode={}",
@@ -181,6 +265,13 @@ pub fn generate(
         } else {
             "resident"
         }
+    )?;
+    writeln!(
+        record,
+        "output_width={}\noutput_height={}\nh264_crf={}",
+        output_spec.width,
+        output_spec.height,
+        export.quality.crf()
     )?;
     let device = Device::new_cuda(0)?;
     let start = Instant::now();
@@ -195,18 +286,33 @@ pub fn generate(
     } else {
         models.join(format!("{name}.safetensors"))
     };
-    weights::verify(&model, bytes, hash)?;
-    weights::verify(
-        &models.join("text_encoder_gguf/t5-v1_1-xxl-encoder-Q5_K_M.gguf"),
-        3_386_856_640,
-        "b51cbb10b1a7aac6dd1c3b62f0ed908bfd06e0b42d2f3577d43e061361f51dae",
-    )?;
+    let t5 = models.join("text_encoder_gguf/t5-v1_1-xxl-encoder-Q5_K_M.gguf");
+    for (component, path, bytes, hash) in [
+        ("ltx", model.as_path(), bytes, hash),
+        (
+            "t5",
+            t5.as_path(),
+            3_386_856_640,
+            "b51cbb10b1a7aac6dd1c3b62f0ed908bfd06e0b42d2f3577d43e061361f51dae",
+        ),
+    ] {
+        let verify_start = Instant::now();
+        weights::verify_with_io(path, bytes, hash, uncached_verify)?;
+        if crate::telemetry::profiling() {
+            println!(
+                "profile_verify component={component} uncached={uncached_verify} bytes={bytes} elapsed_ms={}",
+                verify_start.elapsed().as_millis()
+            );
+        }
+    }
     let generation = Instant::now();
+    let mut stage = generation;
     let (embeddings, mask) = inference::encode_prompt_tokens(prompt, models, p.text_tokens)?;
     println!(
         "stage=text_encoded process_peak_working_set_bytes={:?}",
         aster_core::memory::peak_working_set_bytes()?
     );
+    crate::telemetry::stage(&device, &mut stage, "text_encoder")?;
     let mut rng = Pcg32::new(seed, 1442695040888963407);
     let latents = if let Some(image) = image {
         let input = load_image(ffmpeg, image, p.height, p.width)?;
@@ -224,6 +330,8 @@ pub fn generate(
             &device,
             [p.height, p.width],
         )?;
+        crate::telemetry::stage(&device, &mut stage, "image_and_vae_encoder")?;
+        monitor.set_stage(crate::telemetry::GpuStage::Denoise);
         crate::reference::latent::denoise_model(
             crate::reference::latent::Request {
                 model: &model,
@@ -234,10 +342,16 @@ pub fn generate(
             &device,
             &mut rng,
             [p.height, p.width],
-            dev,
+            crate::reference::latent::DenoiseOptions {
+                dev,
+                grouped_timesteps,
+                fused_softmax,
+                probe_h2d,
+            },
         )?
     } else {
         writeln!(record, "mode=text-to-video")?;
+        monitor.set_stage(crate::telemetry::GpuStage::Denoise);
         inference::denoise(
             &model,
             embeddings,
@@ -247,8 +361,9 @@ pub fn generate(
             [model_frames, p.height, p.width],
         )?
     };
-    let temporal_tiling = !profile.ends_with("-fullvae");
+    crate::telemetry::stage(&device, &mut stage, "denoise")?;
     writeln!(record, "vae_temporal_tiling_enabled={temporal_tiling}")?;
+    monitor.set_stage(crate::telemetry::GpuStage::VaeDecode);
     let video = inference::decode_quality_options(
         &model,
         latents,
@@ -256,23 +371,20 @@ pub fn generate(
         &mut rng,
         p.normalized_noise,
         temporal_tiling,
+        stream_tiles,
     )?;
+    crate::telemetry::stage(&device, &mut stage, "vae_decoder")?;
+    monitor.set_stage(crate::telemetry::GpuStage::Other);
     if video.dims() != [1, 3, model_frames, p.height, p.width] {
         return Err("quality decoded shape mismatch".into());
     }
-    let spec = aster_core::video::VideoSpec {
-        width: p.width,
-        height: p.height,
-        frames: output_frames,
-        fps_num: 24,
-        fps_den: 1,
-    };
-    aster_core::mp4::encode(ffmpeg, output, spec, |writer| {
+    mp4::encode_with_options(ffmpeg, output, spec, export, |writer| {
         for i in 0..output_frames {
             writer.write_frame(i, &inference::frame_rgb(&video, i)?)?;
         }
         Ok(())
     })?;
+    crate::telemetry::stage(&device, &mut stage, "rgb_and_mp4")?;
     let summary = format!(
         "status=generated_not_quality_accepted elapsed_ms={} generation_ms={} process_peak_working_set_bytes={:?}",
         start.elapsed().as_millis(),
@@ -281,7 +393,7 @@ pub fn generate(
     );
     println!(
         "{summary} profile={profile} seed={seed} width={} height={} frames={output_frames}",
-        p.width, p.height
+        output_spec.width, output_spec.height
     );
     writeln!(record, "{summary}")?;
     record.sync_all()?;
@@ -307,10 +419,8 @@ pub(crate) fn load_image(
 }
 
 fn image_tensor(bytes: &[u8], height: usize, width: usize) -> Result<candle_core::Tensor> {
-    if !matches!(
-        [height, width],
-        [224, 448] | [448, 896] | [256, 384] | [384, 576] | [384, 704] | [544, 960]
-    ) || bytes.len() != height * width * 3
+    if !crate::reference::latent::supports_reference_size([height, width])
+        || bytes.len() != height * width * 3
     {
         return Err("invalid image dimensions/extent".into());
     }
@@ -337,7 +447,11 @@ mod tests {
         assert_eq!(t.flatten_all().unwrap().to_vec1::<f32>().unwrap()[0], 1.);
         assert_eq!(t.min_all().unwrap().to_scalar::<f32>().unwrap(), -1.);
         assert!(image_tensor(&pixels[..12], 256, 384).is_err());
-        assert!(image_tensor(&pixels, 384, 256).is_err());
+        assert_eq!(
+            image_tensor(&pixels, 384, 256).unwrap().dims(),
+            [1, 3, 1, 384, 256]
+        );
+        assert!(image_tensor(&pixels, 128, 768).is_err());
     }
     #[test]
     fn profiles_are_bounded_and_noise_is_mixed_in_normalized_space() {

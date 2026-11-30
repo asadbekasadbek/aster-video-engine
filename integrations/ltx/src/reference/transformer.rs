@@ -10,6 +10,139 @@ use candle_video::models::ltx_video::ltx_transformer::{
 };
 use candle_video::models::ltx_video::t2v_pipeline::{TransformerConfig, VideoTransformer3D};
 use nn::{Module, VarBuilder};
+
+#[derive(Clone, Copy)]
+pub(super) enum Timestep<'a> {
+    Dense(&'a Tensor),
+    Prefix { tokens: usize, time: f32 },
+}
+
+#[derive(Clone, Copy)]
+enum TimeLayout {
+    Dense,
+    Prefix(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ForwardInput<'a> {
+    pub latents: &'a Tensor,
+    pub text: &'a Tensor,
+    pub timestep: Timestep<'a>,
+    pub mask: Option<&'a Tensor>,
+    pub grid: [usize; 3],
+    pub rope_scale: Option<(f64, f64, f64)>,
+    pub coords: Option<&'a Tensor>,
+}
+
+#[derive(Clone)]
+struct PreparedForward {
+    hidden_states: Tensor,
+    text: Tensor,
+    mask: Option<Tensor>,
+    temb: Tensor,
+    embedded_timestep: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    layout: TimeLayout,
+}
+
+impl PreparedForward {
+    fn advance(
+        &mut self,
+        block: &LtxVideoTransformerBlock,
+        values_only: bool,
+        fused_softmax: bool,
+        after_submit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let device = self.hidden_states.device();
+        let next = block.forward(
+            &self.hidden_states,
+            &self.text,
+            (self.layout, &self.temb),
+            Some((&self.cos, &self.sin)),
+            self.mask.as_ref(),
+            (values_only, fused_softmax),
+        )?;
+        after_submit()?;
+        device.synchronize()?;
+        self.hidden_states = next;
+        Ok(())
+    }
+}
+
+pub(super) struct GuidancePredictions {
+    pub positive: Tensor,
+    pub negative: Option<Tensor>,
+    pub stg: Option<Tensor>,
+}
+
+#[derive(Default)]
+struct BlockRun<'a> {
+    first: usize,
+    value_blocks: &'a [usize],
+    skip_layer_mask: Option<&'a Tensor>,
+    capture: Option<(usize, &'a mut Option<PreparedForward>)>,
+}
+
+/// Owns the state from this positive forward. Resuming cannot substitute a
+/// different model, text, timestep, mask, or hidden activation.
+pub(super) struct StgPrefix<'a> {
+    model: &'a LtxVideoTransformer3DModel,
+    prepared: PreparedForward,
+    first: usize,
+    value_blocks: &'a [usize],
+}
+
+impl StgPrefix<'_> {
+    pub fn finish(self) -> Result<Tensor> {
+        self.model.run_blocks(
+            self.prepared,
+            BlockRun {
+                first: self.first,
+                value_blocks: self.value_blocks,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+impl TimeLayout {
+    fn apply(
+        self,
+        input: &Tensor,
+        op: impl Fn(&Tensor, Option<usize>) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let Self::Prefix(prefix) = self else {
+            return op(input, None);
+        };
+        let sequence = input.dim(1)?;
+        let first = op(&input.narrow(1, 0, prefix)?, Some(0))?;
+        let rest = op(&input.narrow(1, prefix, sequence - prefix)?, Some(1))?;
+        Tensor::cat(&[first, rest], 1)
+    }
+
+    fn coefficient(tensor: &Tensor, row: Option<usize>) -> Result<Tensor> {
+        match row {
+            Some(row) => tensor.narrow(1, row, 1),
+            None => Ok(tensor.clone()),
+        }
+    }
+
+    fn modulate(self, input: &Tensor, shift: &Tensor, scale: &Tensor) -> Result<Tensor> {
+        let scale = Tensor::ones_like(scale)?.broadcast_add(scale)?;
+        self.apply(input, |part, row| {
+            part.broadcast_mul(&Self::coefficient(&scale, row)?)?
+                .broadcast_add(&Self::coefficient(shift, row)?)
+        })
+    }
+
+    fn gate(self, input: &Tensor, gate: &Tensor) -> Result<Tensor> {
+        self.apply(input, |part, row| {
+            part.broadcast_mul(&Self::coefficient(gate, row)?)
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LtxVideoTransformerBlock {
     norm1: RmsNorm,
@@ -21,6 +154,21 @@ pub struct LtxVideoTransformerBlock {
 }
 
 impl LtxVideoTransformerBlock {
+    fn from_config(c: &LtxVideoTransformer3DModelConfig, vb: VarBuilder) -> Result<Self> {
+        Self::new(
+            c.num_attention_heads * c.attention_head_dim,
+            c.num_attention_heads,
+            c.attention_head_dim,
+            c.cross_attention_dim,
+            &c.qk_norm,
+            c.attention_bias,
+            c.attention_out_bias,
+            c.norm_eps,
+            c.norm_elementwise_affine,
+            vb,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         dim: usize,
@@ -73,20 +221,18 @@ impl LtxVideoTransformerBlock {
         })
     }
 
-    pub fn forward(
+    fn forward(
         &self,
         hidden_states: &Tensor,         // [B, S, dim]
         encoder_hidden_states: &Tensor, // [B, K, dim]
-        temb: &Tensor,                  // [B, T, 6*dim]
+        (layout, temb): (TimeLayout, &Tensor),
         image_rotary_emb: Option<(&Tensor, &Tensor)>,
         encoder_attention_mask: Option<&Tensor>,
-        values_only: bool,
+        (values_only, fused_softmax): (bool, bool),
     ) -> Result<Tensor> {
         let b = hidden_states.dim(0)?;
         let norm_hidden = self.norm1.forward(hidden_states)?;
 
-        // ada_values = scale_shift_table[None,None] + temb.reshape(B, T, 6, dim)
-        // ada_values = scale_shift_table[None,None] + temb.reshape(B, T, 6, dim)
         let (b_temb, t, temb_last) = temb.dims3()?;
         if b_temb != b {
             candle_core::bail!(
@@ -100,9 +246,6 @@ impl LtxVideoTransformerBlock {
             candle_core::bail!("temb last dim must be divisible by 6, got {temb_last}");
         }
         let dim = temb_last / 6;
-        if t != 1 && t != hidden_states.dim(1)? {
-            candle_core::bail!("time embedding must have one value or one per token");
-        }
         let temb_reshaped = temb.reshape((b, t, 6, dim))?;
 
         let table = self
@@ -119,40 +262,16 @@ impl LtxVideoTransformerBlock {
         let scale_mlp = ada.i((.., .., 4, ..))?;
         let gate_mlp = ada.i((.., .., 5, ..))?;
 
-        // norm_hidden_states = norm_hidden_states * (1 + scale_msa) + shift_msa
-        // Align shapes: norm_hidden is [B,S,dim], while shift/scale are [B,T,dim].
-        // In the Python file, T corresponds to the second dimension after time embedding; typically T==1.
-        // We broadcast T over S when T==1.
-
-        let norm_hidden = {
-            let one = Tensor::ones_like(&scale_msa)?;
-            let s = one.broadcast_add(&scale_msa)?; // 1+scale
-            // If T==1, expand to [B,S,dim]
-            let s = if s.dim(1)? == 1 {
-                s.broadcast_as((b, hidden_states.dim(1)?, s.dim(2)?))?
-            } else {
-                s
-            };
-            let sh = if shift_msa.dim(1)? == 1 {
-                shift_msa.broadcast_as((b, hidden_states.dim(1)?, shift_msa.dim(2)?))?
-            } else {
-                shift_msa
-            };
-            norm_hidden.broadcast_mul(&s)?.broadcast_add(&sh)?
-        };
+        let norm_hidden = layout.modulate(&norm_hidden, &shift_msa, &scale_msa)?;
 
         // Self-attn (encoder_hidden_states=None) with RoPE
         let attn1 = if values_only {
             self.attn1.projected_values(&norm_hidden)?
         } else {
-            self.attn1.forward(&norm_hidden, image_rotary_emb)?
+            self.attn1
+                .forward(&norm_hidden, image_rotary_emb, fused_softmax)?
         };
-        let gate_msa = if gate_msa.dim(1)? == 1 {
-            gate_msa.broadcast_as((b, hidden_states.dim(1)?, gate_msa.dim(2)?))?
-        } else {
-            gate_msa
-        };
-        let mut hs = hidden_states.broadcast_add(&attn1.broadcast_mul(&gate_msa)?)?;
+        let mut hs = hidden_states.broadcast_add(&layout.gate(&attn1, &gate_msa)?)?;
 
         // Cross-attn
         let attn2 = self.attn2.forward(
@@ -164,31 +283,9 @@ impl LtxVideoTransformerBlock {
         hs = hs.broadcast_add(&attn2)?;
 
         // MLP
-        let norm2 = self.norm2.forward(&hs)?;
-        let norm2 = {
-            let one = Tensor::ones_like(&scale_mlp)?;
-            let s = one.broadcast_add(&scale_mlp)?;
-            let s = if s.dim(1)? == 1 {
-                s.broadcast_as((b, hs.dim(1)?, s.dim(2)?))?
-            } else {
-                s
-            };
-            let sh = if shift_mlp.dim(1)? == 1 {
-                shift_mlp.broadcast_as((b, hs.dim(1)?, shift_mlp.dim(2)?))?
-            } else {
-                shift_mlp
-            };
-            norm2.broadcast_mul(&s)?.broadcast_add(&sh)?
-        };
+        let norm2 = layout.modulate(&self.norm2.forward(&hs)?, &shift_mlp, &scale_mlp)?;
         let ff = self.ff.forward(&norm2)?;
-        let gate_mlp = if gate_mlp.dim(1)? == 1 {
-            gate_mlp.broadcast_as((b, hs.dim(1)?, gate_mlp.dim(2)?))?
-        } else {
-            gate_mlp
-        };
-        hs = hs.broadcast_add(&ff.broadcast_mul(&gate_mlp)?)?;
-
-        Ok(hs)
+        hs.broadcast_add(&layout.gate(&ff, &gate_mlp)?)
     }
 }
 
@@ -197,6 +294,7 @@ pub struct LtxVideoTransformer3DModel {
     scale_shift_table: Tensor, // [2, inner_dim]
     time_embed: AdaLayerNormSingle,
     caption_projection: PixArtAlphaTextProjection,
+    cached_caption: Option<std::sync::Mutex<Option<(candle_core::TensorId, Tensor)>>>,
     rope: LtxVideoRotaryPosEmbed,
     transformer_blocks: Vec<LtxVideoTransformerBlock>,
     streamed: Option<(
@@ -207,8 +305,12 @@ pub struct LtxVideoTransformer3DModel {
     norm_out: LayerNormNoParams,
 
     proj_out: nn::Linear,
+    pub(crate) adapter: Option<crate::lora::Head>,
+    pub(crate) attention_adapter: Option<crate::attention_lora::Adapter>,
     pipeline_config: TransformerConfig,
-    pub(super) value_blocks: Vec<usize>,
+    pub(super) fused_softmax: bool,
+    #[cfg(feature = "cuda")]
+    pub(super) probe_h2d: bool,
     skip_block_list: Vec<usize>,
 }
 
@@ -292,16 +394,25 @@ impl LtxVideoTransformer3DModel {
 
         let norm_out = LayerNormNoParams::new(1e-6);
         let proj_out = nn::linear(inner_dim, out_channels, vb.pp("proj_out"))?;
+        let (adapter, attention_adapter) =
+            crate::lora::configured(vb.device(), inner_dim, out_channels)?;
 
         Ok(Self {
             proj_in,
             scale_shift_table,
             time_embed,
             caption_projection,
+            cached_caption: match std::env::var("ASTER_REUSE_CAPTION").as_deref() {
+                Ok("1") => Some(std::sync::Mutex::new(None)),
+                Ok("0") | Err(std::env::VarError::NotPresent) => None,
+                _ => candle_core::bail!("ASTER_REUSE_CAPTION must be 0 or 1"),
+            },
             rope,
             transformer_blocks,
             streamed,
             norm_out,
+            adapter,
+            attention_adapter,
             proj_out,
             pipeline_config: TransformerConfig {
                 in_channels: config.in_channels,
@@ -309,7 +420,9 @@ impl LtxVideoTransformer3DModel {
                 patch_size_t: config.patch_size_t,
                 num_layers: config.num_layers,
             },
-            value_blocks: Vec::new(),
+            fused_softmax: false,
+            #[cfg(feature = "cuda")]
+            probe_h2d: false,
             skip_block_list: Vec::new(),
         })
     }
@@ -321,10 +434,10 @@ impl LtxVideoTransformer3DModel {
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
-        hidden_states: &Tensor,                  // [B, S, in_channels]
-        encoder_hidden_states: &Tensor,          // [B, K, caption_channels]
-        timestep: &Tensor,                       // int tensor, shape [B] or [B,1]...
-        encoder_attention_mask: Option<&Tensor>, // [B,K] (1 valid, 0 pad) or already bias
+        hidden_states: &Tensor,
+        encoder_hidden_states: &Tensor,
+        timestep: &Tensor,
+        encoder_attention_mask: Option<&Tensor>,
         num_frames: usize,
         height: usize,
         width: usize,
@@ -332,29 +445,345 @@ impl LtxVideoTransformer3DModel {
         video_coords: Option<&Tensor>,
         skip_layer_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_with_time(
+            hidden_states,
+            encoder_hidden_states,
+            Timestep::Dense(timestep),
+            encoder_attention_mask,
+            num_frames,
+            height,
+            width,
+            rope_interpolation_scale,
+            video_coords,
+            skip_layer_mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_with_time(
+        &self,
+        hidden_states: &Tensor,
+        encoder_hidden_states: &Tensor,
+        timestep: Timestep<'_>,
+        encoder_attention_mask: Option<&Tensor>,
+        num_frames: usize,
+        height: usize,
+        width: usize,
+        rope_interpolation_scale: Option<(f64, f64, f64)>,
+        video_coords: Option<&Tensor>,
+        skip_layer_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let prepared = self.prepare(ForwardInput {
+            latents: hidden_states,
+            text: encoder_hidden_states,
+            timestep,
+            mask: encoder_attention_mask,
+            grid: [num_frames, height, width],
+            rope_scale: rope_interpolation_scale,
+            coords: video_coords,
+        })?;
+        self.run_blocks(
+            prepared,
+            BlockRun {
+                skip_layer_mask,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(super) fn forward_guided(
+        &self,
+        input: ForwardInput<'_>,
+        value_blocks: &[usize],
+    ) -> Result<Tensor> {
+        if !value_blocks.is_empty() {
+            self.validate_stg_blocks(value_blocks)?;
+        }
+        self.run_blocks(
+            self.prepare(input)?,
+            BlockRun {
+                value_blocks,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(super) fn forward_with_stg_prefix<'a>(
+        &'a self,
+        input: ForwardInput<'_>,
+        value_blocks: &'a [usize],
+    ) -> Result<(Tensor, StgPrefix<'a>)> {
+        let first = self.validate_stg_blocks(value_blocks)?;
+        let mut saved = None;
+        let positive = self.run_blocks(
+            self.prepare(input)?,
+            BlockRun {
+                capture: Some((first, &mut saved)),
+                ..Default::default()
+            },
+        )?;
+        let prepared =
+            saved.ok_or_else(|| candle_core::Error::Msg("missing STG branch state".into()))?;
+        Ok((
+            positive,
+            StgPrefix {
+                model: self,
+                prepared,
+                first,
+                value_blocks,
+            },
+        ))
+    }
+
+    fn validate_stg_blocks(&self, value_blocks: &[usize]) -> Result<usize> {
+        if value_blocks.is_empty()
+            || value_blocks
+                .iter()
+                .any(|&i| i >= self.pipeline_config.num_layers)
+            || !self.skip_block_list.is_empty()
+            || self
+                .streamed
+                .as_ref()
+                .is_some_and(|(_, _, text_only)| *text_only)
+        {
+            candle_core::bail!("STG requires valid attention-value indices and reference blocks");
+        }
+        Ok(*value_blocks.iter().min().expect("nonempty STG blocks"))
+    }
+
+    /// Advance each branch by one layer while its weights are resident. These
+    /// are separate forwards over the original tensors, with no batching.
+    pub(super) fn forward_guidance_by_layer(
+        &self,
+        positive: ForwardInput<'_>,
+        negative: Option<ForwardInput<'_>>,
+        stg: Option<&[usize]>,
+        share_prefix: bool,
+    ) -> Result<GuidancePredictions> {
+        if !self.skip_block_list.is_empty()
+            || self
+                .streamed
+                .as_ref()
+                .is_some_and(|(_, _, text_only)| *text_only)
+        {
+            candle_core::bail!("layerwise guidance requires reference blocks without layer skips");
+        }
+        // Every active branch comes from the same diffusion step.
+        let device = positive.latents.device();
+        let mut positive = self.prepare(positive)?;
+        let mut negative = negative.map(|input| self.prepare(input)).transpose()?;
+        let stg_first = stg
+            .map(|blocks| {
+                self.validate_stg_blocks(blocks)
+                    .map(|first| if share_prefix { first } else { 0 })
+            })
+            .transpose()?;
+        let mut perturbed = None;
+        let indices = 0..self.pipeline_config.num_layers;
+        let reader = self
+            .streamed
+            .as_ref()
+            .map(|(file, _, _)| file.start(indices.clone(), &[]))
+            .transpose()
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?
+            .flatten();
+        let profile = crate::telemetry::profiling();
+        let mut weight_us = 0;
+        let mut compute_us = 0;
+        let mut executed = 0;
+        #[cfg(feature = "cuda")]
+        let mut staged = None;
+        #[cfg(feature = "cuda")]
+        let mut staged_count = 0;
+        #[cfg(not(feature = "cuda"))]
+        let staged_count = 0;
+        for index in indices {
+            if stg_first == Some(index) {
+                perturbed = Some(positive.clone());
+            }
+            let owned;
+            let block = if let Some((file, config, _)) = &self.streamed {
+                if profile {
+                    device.synchronize()?;
+                }
+                let start = std::time::Instant::now();
+                #[cfg(feature = "cuda")]
+                let vb = if let Some(pending) = staged.take() {
+                    let ready = file
+                        .finish_staged(index, device, pending)
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                    self.scope_block_weights(index, ready)?
+                } else {
+                    self.block_weights(file, index, device, reader.as_ref())?
+                };
+                #[cfg(not(feature = "cuda"))]
+                let vb = self.block_weights(file, index, device, reader.as_ref())?;
+                if profile {
+                    device.synchronize()?;
+                    weight_us += start.elapsed().as_micros();
+                }
+                owned = LtxVideoTransformerBlock::from_config(config, vb)?;
+                &owned
+            } else {
+                &self.transformer_blocks[index]
+            };
+            let start = std::time::Instant::now();
+            positive.advance(block, false, self.fused_softmax, || {
+                #[cfg(feature = "cuda")]
+                if index + 1 < self.pipeline_config.num_layers
+                    && let Some((file, _, _)) = &self.streamed
+                {
+                    staged = file
+                        .stage_next(index + 1, reader.as_ref())
+                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                    staged_count += usize::from(staged.is_some());
+                }
+                Ok(())
+            })?;
+            executed += 1;
+            if let Some(branch) = &mut negative {
+                branch.advance(block, false, self.fused_softmax, || Ok(()))?;
+                executed += 1;
+            }
+            if let Some(branch) = &mut perturbed {
+                branch.advance(
+                    block,
+                    stg.is_some_and(|blocks| blocks.contains(&index)),
+                    self.fused_softmax,
+                    || Ok(()),
+                )?;
+                executed += 1;
+            }
+            if profile {
+                compute_us += start.elapsed().as_micros();
+            }
+        }
+        if profile {
+            println!(
+                "profile_layerwise weight_wait_upload_us={weight_us} block_forward_us={compute_us} weight_visits={} executed_blocks={executed} gpu_prefetched_blocks={staged_count}",
+                self.pipeline_config.num_layers,
+            );
+        }
+        let finish = |state: PreparedForward| {
+            self.project_output(&state.hidden_states, &state.embedded_timestep, state.layout)
+        };
+        Ok(GuidancePredictions {
+            positive: finish(positive)?,
+            negative: negative.map(finish).transpose()?,
+            stg: perturbed.map(finish).transpose()?,
+        })
+    }
+
+    fn block_weights(
+        &self,
+        file: &crate::prefetch::Stream,
+        index: usize,
+        device: &candle_core::Device,
+        reader: Option<&crate::prefetch::Reader>,
+    ) -> Result<VarBuilder<'static>> {
+        let vb = file
+            .block(index, device, reader)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        self.scope_block_weights(index, vb)
+    }
+
+    fn scope_block_weights(
+        &self,
+        index: usize,
+        vb: VarBuilder<'static>,
+    ) -> Result<VarBuilder<'static>> {
+        let vb = vb.pp("transformer_blocks").pp(index.to_string());
+        match &self.attention_adapter {
+            Some(adapter) => adapter.overlay(index, vb),
+            None => Ok(vb),
+        }
+    }
+
+    fn prepare(&self, input: ForwardInput<'_>) -> Result<PreparedForward> {
+        let ForwardInput {
+            latents: hidden_states,
+            text: encoder_hidden_states,
+            timestep,
+            mask: encoder_attention_mask,
+            grid: [num_frames, height, width],
+            rope_scale: rope_interpolation_scale,
+            coords: video_coords,
+        } = input;
         let (batch, sequence, _) = hidden_states.dims3()?;
-        let time_tokens = match timestep.dims() {
-            [b] if *b == batch => 1,
-            [b, t] if *b == batch && (*t == 1 || *t == sequence) => *t,
-            _ => candle_core::bail!("timestep must be [batch], [batch,1] or [batch,sequence]"),
+        let (layout, time_tokens, time) = match timestep {
+            Timestep::Dense(tensor) => {
+                let rows = match tensor.dims() {
+                    [b] if *b == batch => 1,
+                    [b, t] if *b == batch && (*t == 1 || *t == sequence) => *t,
+                    _ => candle_core::bail!(
+                        "timestep must be [batch], [batch,1] or [batch,sequence]"
+                    ),
+                };
+                (TimeLayout::Dense, rows, tensor.clone())
+            }
+            Timestep::Prefix { tokens, time } => {
+                if batch != 1 || tokens == 0 || tokens >= sequence || !time.is_finite() {
+                    candle_core::bail!(
+                        "grouped timestep requires one sample with a nonempty prefix and suffix and finite time"
+                    );
+                }
+                (
+                    TimeLayout::Prefix(tokens),
+                    2,
+                    Tensor::new(&[[0_f32, time]], hidden_states.device())?,
+                )
+            }
         };
 
         // Convert inputs to model dtype (BF16) if needed
         let model_dtype = self.proj_in.weight().dtype();
         let hidden_states = hidden_states.to_dtype(model_dtype)?;
-        let encoder_hidden_states = encoder_hidden_states.to_dtype(model_dtype)?;
+        let caption_id = encoder_hidden_states.id();
 
         let hidden_states = self.proj_in.forward(&hidden_states)?;
 
-        let timestep = timestep.flatten_all()?.to_dtype(model_dtype)?; // ensure [B] or flat, in BF16
-
-        // 1. AdaLayerNormSingle (Timesteps -> PixArtEmbed -> Silu -> Linear)
-        let (temb, embedded_timestep) = self.time_embed.forward(&timestep)?; // [B, 6*dim], [B, dim]
+        let profile = crate::telemetry::profiling();
+        let time_start = if profile {
+            hidden_states.device().synchronize()?;
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let time = time.flatten_all()?.to_dtype(model_dtype)?;
+        let (temb, embedded_timestep) = self.time_embed.forward(&time)?;
+        if let Some(time_start) = time_start {
+            hidden_states.device().synchronize()?;
+            println!(
+                "profile_timestep input_rows={} elapsed_us={}",
+                batch * time_tokens,
+                time_start.elapsed().as_micros()
+            );
+        }
         let temb = temb.reshape((batch, time_tokens, temb.dim(1)?))?;
         let embedded_timestep =
             embedded_timestep.reshape((batch, time_tokens, embedded_timestep.dim(1)?))?;
 
-        let encoder_hidden_states = self.caption_projection.forward(&encoder_hidden_states)?;
+        let project = || {
+            self.caption_projection
+                .forward(&encoder_hidden_states.to_dtype(model_dtype)?)
+        };
+        let encoder_hidden_states = if let Some(cache) = &self.cached_caption {
+            let mut cache = cache
+                .lock()
+                .map_err(|_| candle_core::Error::Msg("caption cache lock poisoned".into()))?;
+            if let Some((_, result)) = cache.as_ref().filter(|(id, _)| *id == caption_id) {
+                if crate::telemetry::profiling() {
+                    println!("profile_caption=reused");
+                }
+                result.clone()
+            } else {
+                let result = project()?;
+                *cache = Some((caption_id, result.clone()));
+                result
+            }
+        } else {
+            project()?
+        };
 
         // convert encoder_attention_mask to a bias
         let encoder_attention_mask = if let Some(mask) = encoder_attention_mask {
@@ -369,8 +798,6 @@ impl LtxVideoTransformer3DModel {
         } else {
             None
         };
-        let encoder_attention_mask = encoder_attention_mask.as_ref();
-
         let (cos, sin) = self.rope.forward(
             &hidden_states,
             num_frames,
@@ -380,30 +807,73 @@ impl LtxVideoTransformer3DModel {
             video_coords,
         )?;
 
-        // Pass embedded_timestep as conditioning? LTX-Video adds it to temb or similar?
-        // Wait, logic in `forward` block of transformer_ltx.py:
-        // temb is passed to blocks. embedded_timestep is not used explicitly in blocks for this model version?
-        // Let's check block forward. Block uses `temb`.
-        // The `AdaLayerNormSingle` returns (temb, embedded_timestep), but `LtxVideoTransformerBlock`
-        // seems to take `temb`.
-        // `LtxVideoTransformerBlock::forward` signature: `temb: &Tensor`.
+        Ok(PreparedForward {
+            hidden_states,
+            text: encoder_hidden_states,
+            mask: encoder_attention_mask,
+            temb,
+            embedded_timestep,
+            cos,
+            sin,
+            layout,
+        })
+    }
 
-        let mut hidden_states = hidden_states;
+    fn run_blocks(&self, prepared: PreparedForward, run: BlockRun<'_>) -> Result<Tensor> {
+        let PreparedForward {
+            mut hidden_states,
+            text: encoder_hidden_states,
+            mask,
+            temb,
+            embedded_timestep,
+            cos,
+            sin,
+            layout,
+        } = prepared;
+        let BlockRun {
+            first,
+            value_blocks,
+            skip_layer_mask,
+            mut capture,
+        } = run;
+        let profile = crate::telemetry::profiling();
+        let encoder_attention_mask = mask.as_ref();
         let image_rotary_emb = Some((&cos, &sin));
 
         let reader = self
             .streamed
             .as_ref()
             .map(|(stream, _, _)| {
-                stream.start(self.pipeline_config.num_layers, &self.skip_block_list)
+                stream.start(
+                    first..self.pipeline_config.num_layers,
+                    &self.skip_block_list,
+                )
             })
             .transpose()
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?
             .flatten();
-        for index in 0..self.pipeline_config.num_layers {
+        let mut weights_us = 0u128;
+        let mut blocks_us = 0u128;
+        let mut executed_blocks = 0;
+        for index in first..self.pipeline_config.num_layers {
             if self.skip_block_list.contains(&index) {
                 continue;
             }
+            if let Some((before, state)) = &mut capture
+                && index == *before
+            {
+                **state = Some(PreparedForward {
+                    hidden_states: hidden_states.clone(),
+                    text: encoder_hidden_states.clone(),
+                    mask: mask.clone(),
+                    temb: temb.clone(),
+                    embedded_timestep: embedded_timestep.clone(),
+                    cos: cos.clone(),
+                    sin: sin.clone(),
+                    layout,
+                });
+            }
+            executed_blocks += 1;
 
             let original_hidden_states = if skip_layer_mask.is_some() {
                 Some(hidden_states.clone())
@@ -413,11 +883,16 @@ impl LtxVideoTransformer3DModel {
 
             hidden_states = if let Some((file, c, text_only)) = &self.streamed {
                 let device = hidden_states.device();
-                let vb = file
-                    .block(index, device, reader.as_ref())
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?
-                    .pp("transformer_blocks")
-                    .pp(index.to_string());
+                if profile {
+                    device.synchronize()?;
+                }
+                let start = std::time::Instant::now();
+                let vb = self.block_weights(file, index, device, reader.as_ref())?;
+                if profile {
+                    device.synchronize()?;
+                    weights_us += start.elapsed().as_micros();
+                }
+                let compute = std::time::Instant::now();
                 // Keep each backend's original attention and conditioning operations.
                 if *text_only {
                     let block = TextBlock::new(
@@ -440,39 +915,42 @@ impl LtxVideoTransformer3DModel {
                         encoder_attention_mask,
                     )?;
                     device.synchronize()?;
+                    if profile {
+                        blocks_us += compute.elapsed().as_micros();
+                    }
                     y
                 } else {
-                    let block = LtxVideoTransformerBlock::new(
-                        c.num_attention_heads * c.attention_head_dim,
-                        c.num_attention_heads,
-                        c.attention_head_dim,
-                        c.cross_attention_dim,
-                        &c.qk_norm,
-                        c.attention_bias,
-                        c.attention_out_bias,
-                        c.norm_eps,
-                        c.norm_elementwise_affine,
-                        vb,
-                    )?;
-                    let y = block.forward(
-                        &hidden_states,
-                        &encoder_hidden_states,
-                        &temb,
-                        image_rotary_emb,
-                        encoder_attention_mask,
-                        self.value_blocks.contains(&index),
-                    )?;
+                    let block = LtxVideoTransformerBlock::from_config(c, vb)?;
+                    let forward = || {
+                        block.forward(
+                            &hidden_states,
+                            &encoder_hidden_states,
+                            (layout, &temb),
+                            image_rotary_emb,
+                            encoder_attention_mask,
+                            (value_blocks.contains(&index), self.fused_softmax),
+                        )
+                    };
+                    #[cfg(feature = "cuda")]
+                    if self.probe_h2d && index == 0 {
+                        file.probe_transfer(1, device, forward)
+                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                    }
+                    let y = forward()?;
                     device.synchronize()?;
+                    if profile {
+                        blocks_us += compute.elapsed().as_micros();
+                    }
                     y
                 }
             } else {
                 self.transformer_blocks[index].forward(
                     &hidden_states,
                     &encoder_hidden_states,
-                    &temb,
+                    (layout, &temb),
                     image_rotary_emb,
                     encoder_attention_mask,
-                    self.value_blocks.contains(&index),
+                    (value_blocks.contains(&index), self.fused_softmax),
                 )?
             };
 
@@ -490,44 +968,36 @@ impl LtxVideoTransformer3DModel {
             }
         }
 
-        // Final modulation: scale_shift_table[None,None] + embedded_timestep[:, :, None]
-        let b = hidden_states.dim(0)?;
-        let inner_dim = hidden_states.dim(2)?;
+        if profile {
+            println!(
+                "profile_forward weight_wait_upload_us={weights_us} block_forward_us={blocks_us} first_block={first} executed_blocks={executed_blocks}"
+            );
+        }
+        self.project_output(&hidden_states, &embedded_timestep, layout)
+    }
 
-        // scale_shift_table: [2, inner_dim] -> cast to dtype of embedded_timestep
-        let table = self.scale_shift_table.to_dtype(embedded_timestep.dtype())?;
+    fn project_output(
+        &self,
+        hidden_states: &Tensor,
+        embedded_timestep: &Tensor,
+        layout: TimeLayout,
+    ) -> Result<Tensor> {
+        let table = self
+            .scale_shift_table
+            .to_dtype(embedded_timestep.dtype())?
+            .unsqueeze(0)?
+            .unsqueeze(0)?;
+        let scale_shift = table.broadcast_add(&embedded_timestep.unsqueeze(2)?)?;
+        let shift = scale_shift.i((.., .., 0, ..))?;
+        let scale = scale_shift.i((.., .., 1, ..))?;
+        let hidden_states =
+            layout.modulate(&self.norm_out.forward(hidden_states)?, &shift, &scale)?;
 
-        // table: [1, 1, 2, inner_dim]
-        let table = table.unsqueeze(0)?.unsqueeze(0)?;
-
-        // embedded_timestep: [B, T=1, inner_dim] (usually T=1 after pool or similar? AdaLayerNormSingle returns [B, inner_dim]?)
-        // AdaLayerNormSingle returns `emb` which is [B, inner_dim].
-        // We need to check dims.
-        // If embedded_timestep is [B, D].
-        let emb = embedded_timestep.unsqueeze(2)?; // [B,T,1,D]
-
-        // broadcast add: table + emb
-        // [1,1,2,D] + [B,1,1,D] -> [B,1,2,D]
-        let scale_shift = table.broadcast_add(&emb)?;
-
-        let shift = scale_shift.i((.., .., 0, ..))?; // [B, 1, D]
-        let scale = scale_shift.i((.., .., 1, ..))?; // [B, 1, D]
-
-        let mut hidden_states = self.norm_out.forward(&hidden_states)?;
-
-        // (1 + scale) * x + shift
-        let one = Tensor::ones_like(&scale)?;
-        let ss = one.broadcast_add(&scale)?;
-
-        // Broadcast scale/shift to [B, S, D]
-        // S is dim 1 of hidden_states
-        let s_dim = hidden_states.dim(1)?;
-        let ss = ss.broadcast_as((b, s_dim, inner_dim))?;
-        let sh = shift.broadcast_as((b, s_dim, inner_dim))?;
-
-        hidden_states = hidden_states.broadcast_mul(&ss)?.broadcast_add(&sh)?;
-
-        let hidden_states = self.proj_out.forward(&hidden_states)?;
+        let base = self.proj_out.forward(&hidden_states)?;
+        let hidden_states = match &self.adapter {
+            Some(adapter) => adapter.apply(&hidden_states, &base)?,
+            None => base,
+        };
 
         // Residual connection? In Python:
         // output = self.proj_out(self.norm_out(hidden_states))

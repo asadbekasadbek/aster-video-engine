@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
 candle-video = { git = "https://github.com/FerrisMind/candle-video", rev = "ebe43c414d2519535357113cad22d15fba0ce900", default-features = false }
 candle-core = { git = "https://github.com/FerrisMind/candle", branch = "wgpu/vulkan", default-features = false }
 candle-nn = { git = "https://github.com/FerrisMind/candle", branch = "wgpu/vulkan", default-features = false }
@@ -18,11 +19,12 @@ aster-core = { path = "../../crates/aster-core" }
 safetensors = "=0.8.0"
 tokenizers = "=0.23.2"
 sha2 = "=0.10.9"
+half = { version = "=2.7.1", optional = true }
 
 [features]
 teacher-cuda = ["cuda", "candle-nn/cuda"]
 default = []
-cuda = ["candle-video/cuda", "candle-core/cuda"]
+cuda = ["candle-video/cuda", "candle-core/cuda", "dep:half"]
 
 [[bin]]
 name = "aster-ltx"

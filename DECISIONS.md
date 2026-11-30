@@ -94,3 +94,45 @@ Use opt-in teacher-cuda for Qwen captions on this Windows host. Single-frame cap
 Use a separate opt-in reference13b-704-fullvae profile with bounded streaming for the first 13B Dev trial. Keep the existing 2B profiles and text encoder. The trial uses native BF16 weights, positive conditioning and one pass at 704x384; official multi-scale rendering uses additional guidance and a learned upscaler.
 
 Run the 0.9.8 two-pass guidance branches sequentially to bound GPU activation memory; apply STG to self-attention values at the scheduled indices. Use 256px spatial VAE tiles for the 49-frame full-temporal decode. Keep the 2B and existing single-pass 13B profiles available.
+
+## 2026-11-12 — keep measured optimization switches independent
+
+Use 2B Distilled for short performance trials at the user's request. Keep the accepted 13B benchmark and all inference defaults. Offer opt-in streamed T5 active-token evaluation, single-entry conditioning projection reuse, payload-based GPU weight cache sizing and a bounded attention query slice experiment. Compare decoded pixels at fixed prompt, seed, schedule, resolution and frame count. Only label projection cache hits as reused neural operations; track removed padding operations and transferred block payloads separately. Keep the unconditional activation reserve in the existing streaming budget. No regional DiT-output reuse without a dependency bound or independent error evaluation.
+
+## 2026-11-15 — initial trainable 2B scope
+Target the final velocity projection. Earlier layers are frozen and loaded through existing streaming. Store A/B at F32 with a versioned base digest and absolute step in SafeTensors. Use stateless SGD and per-step seeded sampling to make resumed training reproducible. Keep adapter loading opt-in and reject incompatible 13B or resident mode. Derive deeper fine-tuning viability separately from actual backprop and memory measurements.
+
+## 2026-11-15 — v2 attention adapters
+Use a differentiable overlay on the original checkpoint VarBuilder, restricted to final self-attention block 27 of verified 2B. Keep cached base weights frozen. Save v2 configuration and base-specific marker with the learned A/B tensors and step so both inference block implementations see the same effective projection. Admit bounded batch sizes and accumulate detached gradients before one SGD update. Evaluate held-out video separately from changes in decoded pixels. Keep 13B training experimental pending separate authorization and measured backward.
+
+## 2026-11-16 — scope of multi-block training
+
+Allow sorted, distinct self-attention blocks within the final four 2B blocks for bounded training. Preserve the original v2 encoding when only block 27 is selected. Evaluate the existing silk-trained adapter separately from a matched action-trained one-block control. Count a complete boarding sequence only when all seven observations have distinct, increasing frame indices in the decoded video.
+
+## 2026-11-29 — explicit MP4 dimensions and compression
+
+Keep LTX profile sizes bounded and choose their orientation from the explicit output dimensions. Pass the requested canvas to the MP4 adapter. Resize proportionally and center crop only when the two sizes differ. Keep compression configurable independently of the inference profile. Default H.264 compression is CRF 23.
+
+## 2026-11-29 — performance comparison rules
+
+Use the 2B short control for new data-path experiments and the 544×960 reference case for memory and compute verification. The measured full GPU cache suits the short speed trial. At 544×960 the 20% cap is the cheaper measured choice in VRAM. Keep the caption cache disabled for exact parity checks pending the stage-hash experiment.
+
+At 544×960, three fresh rounds confirm 20% VRAM and 512-query slices as the control for future code experiments. The 40% cap can trade 1391 MiB of observed VRAM peak for a median 0.945 s speed gain. The 256-query slice does not provide a repeatable speed or peak-memory benefit on this workload.
+
+Keep grouped timestep modulation explicitly opt-in for 2B image-to-video. Compute the zero-time reference row and the scheduler-time suffix row once per denoising call. Use the two corresponding ranges during attention/MLP modulation and final projection. [Measured tradeoff](docs/grouped-timesteps.md)
+
+## 2026-11-29 — isolated attention and VAE experiments
+
+Keep both switches opt-in on the 2B image-to-video quality path. CUDA fused self-softmax reduces runtime on the 544×960 control and produces a different decoded RGB stream. Keep the original numerical path as the standard. Spatial VAE streaming retains decoded RGB parity with mixed paired speed and memory measurements. Keep the collected-tile schedule as the standard. Prioritize profiling the VAE tile decoder over changes to blending. [Matched experiments](docs/attention-vae-benchmark.md)
+
+## 2026-11-29 — disk and asynchronous transfer experiments
+
+Use direct verified reads and whole-volume counters to reproduce cold 2B comparisons on Windows. Retain standard buffered verification for generation. Treat next-block DMA as a diagnostic until the generator consumes staged weights in a full-pass comparison. On the tested WDDM device, compute-first submission proved overlap. Measure pinned preparation separately from DMA and count resource usage and elapsed time end to end before choosing a default. [Matched experiments](docs/disk-transfer-benchmark.md)
+
+## 2026-11-29 — 13B Dev positive/STG prefix
+
+Allow opt-in reuse only within one multiscale denoising step and only before that STG branch's first perturbation. Keep the continuation tied to its model and prepared conditioning. Start the streamed reader at the resumed block, and preserve the separate negative CFG path and the existing guidance order. The first matched full pair reproduced the historical RGB and removed 1011 block calls. Keep the flag explicit while evidence covers this profile and one real input. [Matched 13B recordings](docs/13b-stg-prefix-benchmark.md)
+
+## 2026-11-30 — exact 13B weight streaming modes
+
+Share one loaded block for all active guidance branches on an opt-in multiscale step and keep separate branch state and GEMM shapes. Use direct packed reads for equal-sized aligned BF16 block groups with a bounded two-buffer host pool. The default loader remains available for unsupported layouts and budgets. Launch copy after submitting current compute and consume the staged weights only after DMA completes. Keep both the low-VRAM synchronous and faster asynchronous options explicit while full 13B evidence covers one real input. [Measured modes and invocation](docs/13b-weight-optimization.md)

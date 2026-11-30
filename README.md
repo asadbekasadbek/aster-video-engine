@@ -78,3 +78,28 @@ Windows x64 CPU student training: see [Russian quick start](docs/student-trainin
 Для эксперимента с предзагрузкой на Windows скопируйте [.env.example](.env.example) в .env и запустите генерацию из корня проекта. Настройки RAM и VRAM описаны в [инструкции LTX](integrations/ltx/README.md).
 
 [Локальная проверка моделей-учителей на DAVIS](docs/research-teachers.md)
+
+### Measured 2B performance switches
+
+See [RTX 4070 benchmarks and PowerShell example](docs/2b-optimization.md) for streamed T5 padding removal, caption projection reuse, cache sizing, memory budgets and stage profiling. The experiment uses the 2B Distilled image-to-video profile. The accepted 13B Dev video has its own timing record.
+
+For the two-pass 13B Dev profile, see [the fast PowerShell launch and matched RTX 4070 runs](docs/13b-weight-optimization.md). The fastest measured mode uses shared weights across guidance branches, packed BF16 reads and next-block CUDA prefetch. Decoded frames matched the historical reference.
+
+## Rust/CUDA LoRA training
+
+The 2B Distilled worker supports training and loading a low-rank adapter for the final velocity projection. For the dataset format, PowerShell commands, checkpoint resume, measured resource usage and compatible tensors see [LTX LoRA](docs/ltx-lora.md).
+
+For configurable self-attention LoRA (Q, K, V and output), see [training commands, memory limits and held-out video comparisons](docs/attention-lora.md).
+For multi-block 2B training, matched action comparisons, memory and example configs, see the [multi-block taxi experiment](docs/multiblock-taxi/report.md).
+
+## Размер и качество MP4
+
+В команде `aster quality` задайте `--width` и `--height` вместе. Например, для вертикального видео 544×960 из фотографии выполните из корня проекта
+
+```powershell
+.\target\release\aster.exe quality --prompt 'Blossom clusters sway gently in a light breeze. Locked camera.' --output artifacts/blossoms-544x960.mp4 --worker .\target\ltx\release\aster-ltx.exe --profile reference960-3s-fullvae --image 'C:\path\photo.jpg' --width 544 --height 960 --quality high
+```
+
+Обе стороны должны быть чётными числами от 2 до 4096. Длинные видео также ограничены общим размером кадров. Вертикальный размер включает вертикальную генерацию. Профиль выбирает внутреннее разрешение модели. Когда оно отличается от запрошенного, FFmpeg масштабирует с сохранением пропорций и обрезает по центру до заданного размера.
+
+`--quality draft` задаёт CRF 28, `standard` — CRF 23 по умолчанию, `high` — CRF 16. Этот параметр управляет сжатием MP4. Выбирайте `--profile` для изменения разрешения модели, числа кадров или перехода на профиль 13B Dev. Размеры модели и MP4 и использованный CRF записываются в файл `.params.txt`.

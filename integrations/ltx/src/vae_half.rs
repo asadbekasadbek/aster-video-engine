@@ -9,6 +9,87 @@ use candle_video::models::ltx_video::vae::{
     LtxVideoEncoder3d,
 };
 
+#[derive(Clone, Copy)]
+enum TilePhase {
+    Decode,
+    Assemble,
+}
+
+#[derive(Default)]
+struct TileTiming {
+    #[cfg(feature = "cuda")]
+    cuda: Option<CudaTileTiming>,
+}
+
+#[cfg(feature = "cuda")]
+use candle_core::cuda_backend::cudarc::driver::{CudaEvent, CudaStream, sys::CUevent_flags};
+
+#[cfg(feature = "cuda")]
+struct CudaTileTiming {
+    stream: std::sync::Arc<CudaStream>,
+    intervals: Vec<(TilePhase, CudaEvent, CudaEvent)>,
+}
+
+impl TileTiming {
+    fn new(_input: &Tensor, _enabled: bool) -> Self {
+        Self {
+            #[cfg(feature = "cuda")]
+            cuda: _input.device().as_cuda_device().ok().and_then(|device| {
+                _enabled.then(|| CudaTileTiming {
+                    stream: device.cuda_stream(),
+                    intervals: Vec::new(),
+                })
+            }),
+        }
+    }
+
+    fn measure<T>(&mut self, _phase: TilePhase, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(feature = "cuda")]
+        if let Some(timing) = &mut self.cuda {
+            let flags = Some(CUevent_flags::CU_EVENT_DEFAULT);
+            let start = timing
+                .stream
+                .record_event(flags)
+                .map_err(candle_core::Error::wrap)?;
+            let tensor = run()?;
+            let end = timing
+                .stream
+                .record_event(flags)
+                .map_err(candle_core::Error::wrap)?;
+            timing.intervals.push((_phase, start, end));
+            return Ok(tensor);
+        }
+        run()
+    }
+
+    fn report(self, _stream_tiles: bool) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(timing) = self.cuda {
+            timing
+                .stream
+                .synchronize()
+                .map_err(candle_core::Error::wrap)?;
+            let mut decode = 0.;
+            let mut assemble = 0.;
+            let mut tiles = 0;
+            for (phase, start, end) in timing.intervals {
+                let ms = f64::from(start.elapsed_ms(&end).map_err(candle_core::Error::wrap)?);
+                match phase {
+                    TilePhase::Decode => {
+                        decode += ms;
+                        tiles += 1;
+                    }
+                    TilePhase::Assemble => assemble += ms,
+                }
+            }
+            println!(
+                "profile_vae_tiles stream_tiles={_stream_tiles} tiles={tiles} decode_gpu_timeline_ms={decode:.3} assemble_gpu_timeline_ms={assemble:.3}"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub struct Half<M> {
     net: M,
     pub mean: Tensor,
@@ -122,6 +203,48 @@ impl<M> Half<M> {
             .broadcast_mul(&one_minus)?
             .add(&b_head.broadcast_mul(&w)?)?;
         Tensor::cat(&[&mixed, &b_tail], 2)
+    }
+
+    fn assemble_spatial(
+        &self,
+        [rows, columns]: [usize; 2],
+        [sample_height, sample_width]: [usize; 2],
+        timing: &mut TileTiming,
+        mut get_tile: impl FnMut(usize, usize, &mut TileTiming) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let stride_h = self.tile_sample_stride_height;
+        let stride_w = self.tile_sample_stride_width;
+        let blend_h = self.tile_sample_min_height.saturating_sub(stride_h);
+        let blend_w = self.tile_sample_min_width.saturating_sub(stride_w);
+        let mut prev_row_blended = Vec::new();
+        let mut result_rows = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut result_row = Vec::with_capacity(columns);
+            let mut curr_row_blended = Vec::with_capacity(columns);
+            for col in 0..columns {
+                let tile = get_tile(row, col, timing)?;
+                let (tile, sliced) = timing.measure(TilePhase::Assemble, || {
+                    let mut tile = tile;
+                    if let Some(above) = prev_row_blended.get(col) {
+                        tile = self.blend_v(above, &tile, blend_h)?;
+                    }
+                    if let Some(left) = curr_row_blended.last() {
+                        tile = self.blend_h(left, &tile, blend_w)?;
+                    }
+                    let h = stride_h.min(tile.dim(3)?);
+                    let w = stride_w.min(tile.dim(4)?);
+                    let sliced = tile.i((.., .., .., 0..h, 0..w))?;
+                    Ok((tile, sliced))
+                })?;
+                curr_row_blended.push(tile);
+                result_row.push(sliced);
+            }
+            result_rows.push(timing.measure(TilePhase::Assemble, || Tensor::cat(&result_row, 4))?);
+            prev_row_blended = curr_row_blended;
+        }
+        timing.measure(TilePhase::Assemble, || {
+            Tensor::cat(&result_rows, 3)?.i((.., .., .., 0..sample_height, 0..sample_width))
+        })
     }
 }
 impl Half<LtxVideoEncoder3d> {
@@ -244,19 +367,38 @@ impl Half<LtxVideoDecoder3d> {
         )?;
         Self::new(net, c, vb, small_tiles)
     }
-    pub fn decode(&self, z: &Tensor, time: &Tensor, temporal: bool) -> Result<Tensor> {
+    pub fn decode(
+        &self,
+        z: &Tensor,
+        time: &Tensor,
+        temporal: bool,
+        stream_tiles: bool,
+    ) -> Result<Tensor> {
         let (_, _, t, h, w) = z.dims5()?;
         if temporal && t > self.tile_sample_min_num_frames / self.temporal_compression_ratio {
             self.temporal_tiled_decode(z, Some(time), false)
         } else if h > self.tile_sample_min_height / self.spatial_compression_ratio
             || w > self.tile_sample_min_width / self.spatial_compression_ratio
         {
-            self.tiled_decode(z, Some(time), false)
+            self.tiled_decode(
+                z,
+                Some(time),
+                false,
+                stream_tiles,
+                !temporal && crate::telemetry::profiling(),
+            )
         } else {
             self.net.forward(z, Some(time), false)
         }
     }
-    fn tiled_decode(&self, z: &Tensor, temb: Option<&Tensor>, train: bool) -> Result<Tensor> {
+    fn tiled_decode(
+        &self,
+        z: &Tensor,
+        temb: Option<&Tensor>,
+        train: bool,
+        stream_tiles: bool,
+        profile_tiles: bool,
+    ) -> Result<Tensor> {
         // python tiled_decode: loops in latent-space, blends/crops in sample-space [file:1]
         let (_b, _c, _t, height, width) = z.dims5()?;
 
@@ -269,58 +411,36 @@ impl Half<LtxVideoDecoder3d> {
         let tile_latent_stride_h = self.tile_sample_stride_height / self.spatial_compression_ratio;
         let tile_latent_stride_w = self.tile_sample_stride_width / self.spatial_compression_ratio;
 
-        let blend_h = self
-            .tile_sample_min_height
-            .saturating_sub(self.tile_sample_stride_height);
-        let blend_w = self
-            .tile_sample_min_width
-            .saturating_sub(self.tile_sample_stride_width);
-
-        // rows[i][j] = decoder(tile)
-        let mut rows: Vec<Vec<Tensor>> = Vec::new();
-        for i in (0..height).step_by(tile_latent_stride_h) {
-            let mut row: Vec<Tensor> = Vec::new();
-            for j in (0..width).step_by(tile_latent_stride_w) {
+        let h_tiles = height.div_ceil(tile_latent_stride_h);
+        let w_tiles = width.div_ceil(tile_latent_stride_w);
+        let decode = |row: usize, col: usize, timing: &mut TileTiming| {
+            timing.measure(TilePhase::Decode, || {
+                let i = row * tile_latent_stride_h;
+                let j = col * tile_latent_stride_w;
                 let h_end = (i + tile_latent_min_h).min(height);
                 let w_end = (j + tile_latent_min_w).min(width);
                 let tile = z.i((.., .., .., i..h_end, j..w_end))?;
-                let dec = self.net.forward(&tile, temb, train)?;
-                row.push(dec);
-            }
-            rows.push(row);
-        }
-
-        let mut prev_row_blended: Vec<Tensor> = Vec::new();
-        let mut result_rows: Vec<Tensor> = Vec::with_capacity(rows.len());
-        for (ri, row) in rows.iter().enumerate() {
-            let mut result_row: Vec<Tensor> = Vec::with_capacity(row.len());
-            let mut curr_row_blended: Vec<Tensor> = Vec::with_capacity(row.len());
-            for (cj, tile) in row.iter().enumerate() {
-                let mut tile = tile.clone();
-
-                if ri > 0 {
-                    let above = &prev_row_blended[cj];
-                    tile = self.blend_v(above, &tile, blend_h)?;
+                self.net.forward(&tile, temb, train)
+            })
+        };
+        let mut timing = TileTiming::new(z, profile_tiles);
+        let grid = [h_tiles, w_tiles];
+        let size = [sample_height, sample_width];
+        let dec = if stream_tiles {
+            self.assemble_spatial(grid, size, &mut timing, decode)?
+        } else {
+            let mut tiles = Vec::with_capacity(h_tiles * w_tiles);
+            for row in 0..h_tiles {
+                for col in 0..w_tiles {
+                    tiles.push(decode(row, col, &mut timing)?);
                 }
-                if cj > 0 {
-                    let left = &curr_row_blended[cj - 1];
-                    tile = self.blend_h(left, &tile, blend_w)?;
-                }
-
-                // Store fully blended tile for future neighbors
-                curr_row_blended.push(tile.clone());
-
-                let h_slice = self.tile_sample_stride_height.min(tile.dim(3)?);
-                let w_slice = self.tile_sample_stride_width.min(tile.dim(4)?);
-                let sliced_tile = tile.i((.., .., .., 0..h_slice, 0..w_slice))?;
-                result_row.push(sliced_tile);
             }
-            result_rows.push(Tensor::cat(&result_row, 4)?);
-            prev_row_blended = curr_row_blended;
-        }
-
-        let dec = Tensor::cat(&result_rows, 3)?;
-        dec.i((.., .., .., 0..sample_height, 0..sample_width))
+            self.assemble_spatial(grid, size, &mut timing, |row, col, _| {
+                Ok(tiles[row * w_tiles + col].clone())
+            })?
+        };
+        timing.report(stream_tiles)?;
+        Ok(dec)
     }
 
     // ===== temporal tiling =====
@@ -355,7 +475,7 @@ impl Half<LtxVideoDecoder3d> {
 
             let decoded =
                 if tile.dims5()?.3 > tile_latent_min_h || tile.dims5()?.4 > tile_latent_min_w {
-                    self.tiled_decode(&tile, temb, train)?
+                    self.tiled_decode(&tile, temb, train, false, false)?
                 } else {
                     self.net.forward(&tile, temb, train)?
                 };
@@ -400,5 +520,60 @@ impl Half<LtxVideoDecoder3d> {
 
         let dec = Tensor::cat(&result_row, 2)?;
         dec.i((.., .., 0..num_sample_frames, .., ..))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    #[test]
+    fn spatial_assembly_blends_both_axes_with_clipped_edge_tiles() -> Result<()> {
+        let config = candle_video::models::ltx_video::configs::presets::v0_9_8_distilled_2b().vae;
+        for dtype in [DType::F32, DType::BF16] {
+            let vb = VarBuilder::zeros(dtype, &Device::Cpu);
+            let mut half = Half::new((), &config, vb, true)?;
+            half.tile_sample_min_height = 5;
+            half.tile_sample_min_width = 5;
+            half.tile_sample_stride_height = 3;
+            half.tile_sample_stride_width = 3;
+            let mut coordinates = Vec::new();
+            let video = half.assemble_spatial(
+                [2, 2],
+                [6, 6],
+                &mut TileTiming::default(),
+                |row, col, _| {
+                    coordinates.push((row, col));
+                    let extent = [5, 3];
+                    Tensor::full(
+                        (8 * row + 4 * col) as f32,
+                        (1, 1, 1, extent[row], extent[col]),
+                        &Device::Cpu,
+                    )?
+                    .to_dtype(dtype)
+                },
+            )?;
+            assert_eq!(coordinates, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+            assert_eq!(video.dims(), [1, 1, 1, 6, 6]);
+            // At the center the vertical blend uses the already blended
+            // upper row, then the horizontal blend applies the left neighbor.
+            let expected = [
+                [0., 0., 0., 0., 2., 4.],
+                [0., 0., 0., 0., 2., 4.],
+                [0., 0., 0., 0., 2., 4.],
+                [0., 0., 0., 0., 1., 4.],
+                [4., 4., 4., 4., 5.5, 8.],
+                [8., 8., 8., 8., 10., 12.],
+            ];
+            assert_eq!(
+                video
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                expected.concat()
+            );
+        }
+        Ok(())
     }
 }

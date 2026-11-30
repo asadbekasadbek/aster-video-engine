@@ -71,13 +71,39 @@ pub(crate) fn encode_prompt_tokens(
     }
     let mut ids = encoding.get_ids().to_vec();
     let mut mask = encoding.get_attention_mask().to_vec();
+    let active = ids.len();
     ids.resize(tokens, 0);
     mask.resize(tokens, 0);
     let ids = Tensor::from_vec(ids, (1, tokens), &Device::Cpu)?;
     let mask = Tensor::from_vec(mask, (1, tokens), &Device::Cpu)?;
     let path = models.join("text_encoder_gguf/t5-v1_1-xxl-encoder-Q5_K_M.gguf");
     let embeddings = if weights::streaming()? {
-        crate::stream_t5::encode(&path, &ids, &mask)?
+        let trim = match std::env::var("ASTER_T5_TRIM_PADDING").as_deref() {
+            Ok("1") => true,
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("ASTER_T5_TRIM_PADDING must be 0 or 1".into()),
+        };
+        if trim
+            && active > 0
+            && active < tokens
+            && encoding.get_attention_mask().iter().all(|&m| m == 1)
+        {
+            // Padded keys have zero attention probability. Padded query outputs
+            // are never observed by the masked cross-attention in the video model.
+            println!(
+                "t5_active_rows={active} t5_skipped_padding_rows={}",
+                tokens - active
+            );
+            let result = crate::stream_t5::encode(
+                &path,
+                &ids.narrow(1, 0, active)?,
+                &mask.narrow(1, 0, active)?,
+            )?;
+            result.pad_with_zeros(1, 0, tokens - active)?
+        } else {
+            println!("t5_active_rows={active} t5_skipped_padding_rows=0");
+            crate::stream_t5::encode(&path, &ids, &mask)?
+        }
     } else {
         QuantizedT5EncoderModel::load(path, &Device::Cpu)?.forward(&ids, Some(&mask))?
     };
@@ -180,7 +206,15 @@ pub(crate) fn decode_quality(
     rng: &mut Pcg32,
     normalized_noise: bool,
 ) -> Result<Tensor> {
-    decode_quality_options(model_path, latents, device, rng, normalized_noise, true)
+    decode_quality_options(
+        model_path,
+        latents,
+        device,
+        rng,
+        normalized_noise,
+        true,
+        false,
+    )
 }
 
 pub(crate) fn decode_quality_options(
@@ -190,6 +224,7 @@ pub(crate) fn decode_quality_options(
     rng: &mut Pcg32,
     normalized_noise: bool,
     temporal_tiling: bool,
+    stream_tiles: bool,
 ) -> Result<Tensor> {
     let config = presets::v0_9_8_distilled_2b();
     let small_tiles = !temporal_tiling && matches!(latents.dim(2)?, 7 | 10);
@@ -222,7 +257,12 @@ pub(crate) fn decode_quality_options(
             weights::vae_half(model_path, false, device)?,
             small_tiles,
         )?;
-        vae.decode(&prepare(&vae.mean, &vae.std)?, &timestep, temporal_tiling)?
+        vae.decode(
+            &prepare(&vae.mean, &vae.std)?,
+            &timestep,
+            temporal_tiling,
+            stream_tiles,
+        )?
     } else {
         let tensors = weights::load(model_path, true, DType::BF16, device, WEIGHT_LIMIT)?;
         let mut vae = AutoencoderKLLtxVideo::new(

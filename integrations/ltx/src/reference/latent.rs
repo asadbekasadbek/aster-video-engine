@@ -1,3 +1,4 @@
+use super::transformer::Timestep;
 use crate::{
     inference,
     weights::{self, Result},
@@ -6,9 +7,7 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_video::{
     models::ltx_video::{
-        configs::presets,
-        scheduler::FlowMatchEulerDiscreteScheduler,
-        t2v_pipeline::{LtxPipeline, VideoTransformer3D},
+        configs::presets, scheduler::FlowMatchEulerDiscreteScheduler, t2v_pipeline::LtxPipeline,
         vae::AutoencoderKLLtxVideo,
     },
     utils::deterministic_rng::Pcg32,
@@ -19,16 +18,20 @@ pub fn encode_frame(path: &Path, frame: &Tensor, device: &Device) -> Result<Tens
     encode_frame_sized(path, frame, device, [inference::HEIGHT, inference::WIDTH])
 }
 
+pub(crate) fn supports_reference_size([height, width]: [usize; 2]) -> bool {
+    matches!(
+        [height.min(width), height.max(width)],
+        [224, 448] | [448, 896] | [256, 384] | [384, 576] | [384, 704] | [544, 960]
+    )
+}
+
 pub fn encode_frame_sized(
     path: &Path,
     frame: &Tensor,
     device: &Device,
     size: [usize; 2],
 ) -> Result<Tensor> {
-    if !matches!(
-        size,
-        [224, 448] | [448, 896] | [256, 384] | [384, 576] | [384, 704] | [544, 960]
-    ) {
+    if !supports_reference_size(size) {
         return Err("unsupported reference dimensions".into());
     }
     if frame.dims().len() != 5
@@ -99,7 +102,7 @@ pub fn denoise_sized(
     rng: &mut Pcg32,
     size: [usize; 2],
 ) -> Result<Tensor> {
-    denoise_model(request, device, rng, size, false)
+    denoise_model(request, device, rng, size, DenoiseOptions::default())
 }
 
 /// Thirty rectified-flow steps, half linear in noise and half quadratic.
@@ -113,18 +116,29 @@ pub fn dev_sigmas() -> Vec<f32> {
         .collect()
 }
 
+#[derive(Default)]
+pub struct DenoiseOptions {
+    pub dev: bool,
+    pub grouped_timesteps: bool,
+    pub fused_softmax: bool,
+    pub probe_h2d: bool,
+}
+
 pub fn denoise_model(
     request: Request<'_>,
     device: &Device,
     rng: &mut Pcg32,
     size: [usize; 2],
-    dev: bool,
+    options: DenoiseOptions,
 ) -> Result<Tensor> {
+    let DenoiseOptions {
+        dev,
+        grouped_timesteps,
+        fused_softmax,
+        probe_h2d,
+    } = options;
     inference::validate_frames(request.frames)?;
-    if !matches!(
-        size,
-        [224, 448] | [448, 896] | [256, 384] | [384, 576] | [384, 704] | [544, 960]
-    ) {
+    if !supports_reference_size(size) {
         return Err("unsupported reference dimensions".into());
     }
     let config = if dev {
@@ -152,6 +166,15 @@ pub fn denoise_model(
             VarBuilder::from_tensors(tensors, DType::BF16, device),
         )?
     };
+    transformer.fused_softmax = fused_softmax;
+    #[cfg(feature = "cuda")]
+    {
+        transformer.probe_h2d = probe_h2d;
+    }
+    #[cfg(not(feature = "cuda"))]
+    if probe_h2d {
+        return Err("transfer probe requires a CUDA build".into());
+    }
     let mut schedule = config.scheduler;
     schedule.shift_terminal = None;
     let mut scheduler = FlowMatchEulerDiscreteScheduler::new(schedule)?;
@@ -205,19 +228,27 @@ pub fn denoise_model(
     let mut frozen_error = 0_f32;
     let mut forwards = 0;
     for t in scheduler.timesteps().to_vec1::<f32>()? {
-        let time = if reference.is_some() {
-            let mut times = vec![t; f * h * w];
-            times[..frozen_tokens].fill(0.0);
-            Tensor::from_vec(times, (1, f * h * w), device)?
+        let dense_time;
+        let time = if grouped_timesteps {
+            Timestep::Prefix {
+                tokens: frozen_tokens,
+                time: t,
+            }
         } else {
-            Tensor::full(t, (1,), device)?
+            dense_time = if reference.is_some() {
+                let mut times = vec![t; f * h * w];
+                times[..frozen_tokens].fill(0.0);
+                Tensor::from_vec(times, (1, f * h * w), device)?
+            } else {
+                Tensor::full(t, (1,), device)?
+            };
+            Timestep::Dense(&dense_time)
         };
-        let prediction = VideoTransformer3D::forward(
-            &mut transformer,
+        let prediction = transformer.forward_with_time(
             &latents.to_dtype(DType::BF16)?,
             &embeddings,
-            &time,
-            &mask,
+            time,
+            Some(&mask),
             f,
             h,
             w,
@@ -225,6 +256,10 @@ pub fn denoise_model(
             Some(&coords),
             None,
         )?;
+        #[cfg(feature = "cuda")]
+        {
+            transformer.probe_h2d = false;
+        }
         latents = scheduler
             .step(&prediction.to_dtype(DType::F32)?, t, &latents, None)?
             .prev_sample;

@@ -24,6 +24,23 @@ pub struct BlockFile {
     metadata: aster_core::model::Inspection,
 }
 
+const BLOCK_PREFIX: &str = "model.diffusion_model.transformer_blocks.";
+
+#[cfg(feature = "cuda")]
+pub(crate) struct PackedGroup {
+    offset: u64,
+    pub bytes: usize,
+    pub tensors: Vec<PackedTensor>,
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) struct PackedTensor {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub offset_elements: usize,
+    pub elements: usize,
+}
+
 impl BlockFile {
     pub fn open(path: &Path, group_limit: usize) -> Result<Self> {
         let mut file = File::open(path)?;
@@ -33,6 +50,111 @@ impl BlockFile {
             group_limit,
             metadata,
         })
+    }
+
+    /// Maximum retained BF16 payload for one transformer block, excluding activations.
+    pub fn max_block_bytes(&self, layers: usize) -> Result<usize> {
+        let mut sizes = vec![0usize; layers];
+        for key in self.metadata.metadata.offset_keys() {
+            let Some(path) = key.strip_prefix(BLOCK_PREFIX) else {
+                continue;
+            };
+            let (index, _) = path.split_once('.').ok_or("invalid block tensor name")?;
+            let size = sizes
+                .get_mut(index.parse::<usize>()?)
+                .ok_or("unexpected block index")?;
+            let info = self
+                .metadata
+                .metadata
+                .info(&key)
+                .ok_or("missing block metadata")?;
+            let bytes = info
+                .shape
+                .iter()
+                .try_fold(2usize, |n, dim| n.checked_mul(*dim))
+                .ok_or("block tensor size overflow")?;
+            *size = size.checked_add(bytes).ok_or("block size overflow")?;
+        }
+        if sizes.is_empty() || sizes.contains(&0) {
+            return Err("missing transformer blocks".into());
+        }
+        let largest = sizes.into_iter().max().ok_or("missing blocks")?;
+        if largest > self.group_limit {
+            return Err("transformer block exceeds weight budget".into());
+        }
+        Ok(largest)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn packed_groups(&self, layers: usize) -> Result<Option<Vec<PackedGroup>>> {
+        if !cfg!(target_endian = "little") {
+            return Ok(None);
+        }
+        let remapper = KeyRemapper::new();
+        let mut groups = (0..layers).map(|_| Vec::new()).collect::<Vec<_>>();
+        for key in self.metadata.metadata.offset_keys() {
+            let Some(path) = key.strip_prefix(BLOCK_PREFIX) else {
+                continue;
+            };
+            let (index, _) = path.split_once('.').ok_or("invalid block tensor name")?;
+            let group = groups
+                .get_mut(index.parse::<usize>()?)
+                .ok_or("unexpected block index")?;
+            let info = self
+                .metadata
+                .metadata
+                .info(&key)
+                .ok_or("missing block metadata")?;
+            if info.dtype != safetensors::Dtype::BF16 {
+                return Ok(None);
+            }
+            group.push((
+                info.data_offsets,
+                clean_weight_name(&remapper.remap_key(&key)).to_owned(),
+                info.shape.clone(),
+            ));
+        }
+        let mut packed = Vec::with_capacity(layers);
+        for mut group in groups {
+            group.sort_unstable_by_key(|(offset, _, _)| offset.0);
+            let start = group.first().ok_or("missing transformer block")?.0.0;
+            let mut end = start;
+            let mut tensors = Vec::with_capacity(group.len());
+            for ((left, right), name, shape) in group {
+                // Preserve CUDA allocation alignment for every tensor view.
+                if left != end || (left - start) % 256 != 0 || (right - left) % 2 != 0 {
+                    return Ok(None);
+                }
+                tensors.push(PackedTensor {
+                    name,
+                    shape,
+                    offset_elements: (left - start) / 2,
+                    elements: (right - left) / 2,
+                });
+                end = right;
+            }
+            let bytes = end - start;
+            if bytes == 0 || bytes > self.group_limit {
+                return Err("packed block exceeds weight budget".into());
+            }
+            packed.push(PackedGroup {
+                offset: 8 + self.metadata.header_bytes + start as u64,
+                bytes,
+                tensors,
+            });
+        }
+        Ok(Some(packed))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn read_packed(&self, group: &PackedGroup, destination: &mut [u8]) -> Result<()> {
+        if destination.len() != group.bytes {
+            return Err("wrong packed block destination length".into());
+        }
+        let mut file = self.file.lock().map_err(|_| "checkpoint lock poisoned")?;
+        file.seek(SeekFrom::Start(group.offset))?;
+        file.read_exact(destination)?;
+        Ok(())
     }
 
     pub fn builder(
@@ -53,7 +175,7 @@ impl BlockFile {
         device: &Device,
     ) -> Result<HashMap<String, Tensor>> {
         let scope = index.map_or(Scope::Shared, |i| {
-            Scope::Block(format!("model.diffusion_model.transformer_blocks.{i}."))
+            Scope::Block(format!("{BLOCK_PREFIX}{i}."))
         });
         let mut file = self.file.lock().map_err(|_| "checkpoint lock poisoned")?;
         load_from(
@@ -65,6 +187,13 @@ impl BlockFile {
             self.group_limit,
         )
     }
+}
+
+fn clean_weight_name(name: &str) -> &str {
+    name.strip_prefix("vae.")
+        .or_else(|| name.strip_prefix("model.diffusion_model."))
+        .or_else(|| name.strip_prefix("transformer."))
+        .unwrap_or(name)
 }
 
 enum Scope {
@@ -96,18 +225,52 @@ impl Scope {
 }
 
 pub fn verify(path: &Path, size: u64, expected: &str) -> Result<()> {
-    let mut file = File::open(path)?;
-    if !file.metadata()?.is_file() || file.metadata()?.len() != size {
+    verify_with_io(path, size, expected, false)
+}
+
+pub(crate) fn verify_with_io(path: &Path, size: u64, expected: &str, uncached: bool) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    if uncached {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+            options.custom_flags(FILE_FLAG_NO_BUFFERING);
+        }
+        #[cfg(not(windows))]
+        return Err("uncached verification experiment requires Windows".into());
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != size {
         return Err(format!("wrong file type or size: {}", path.display()).into());
     }
     let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
+    const CHUNK: usize = 1024 * 1024;
+    // The tested NTFS volumes have 512-byte logical and 4096-byte physical sectors.
+    // Keep the read size, file position and heap buffer aligned to 4096 bytes.
+    let alignment = if uncached { 4096 } else { 1 };
+    let mut allocation = vec![0u8; CHUNK + alignment - 1];
+    let offset = allocation.as_ptr().align_offset(alignment);
+    let buffer = &mut allocation[offset..offset + CHUNK];
+    let mut remaining = size;
+    while remaining != 0 {
+        let needed = remaining.min(CHUNK as u64) as usize;
+        if uncached {
+            let request = needed.next_multiple_of(alignment);
+            let actual = file.read(&mut buffer[..request])?;
+            if actual != needed {
+                return Err(format!("short or changed direct read: {}", path.display()).into());
+            }
+        } else {
+            file.read_exact(&mut buffer[..needed])?;
         }
-        hash.update(&buffer[..n]);
+        hash.update(&buffer[..needed]);
+        remaining -= needed as u64;
+    }
+    if file.metadata()?.len() != size {
+        return Err(format!("file size changed during verification: {}", path.display()).into());
     }
     if format!("{:x}", hash.finalize()) != expected {
         return Err(format!("SHA-256 mismatch: {}", path.display()).into());
@@ -208,16 +371,31 @@ fn load_from(
     }
     let mut tensors = HashMap::new();
     let mut residency = aster_core::residency::Manager::new([0, 512 * 1024 * 1024, limit]);
+    let profile = matches!(&scope, Scope::Block(_))
+        && device.is_cpu()
+        && crate::telemetry::weight_io_profiling();
+    let mut allocation_us = 0;
+    let mut read_us = 0;
+    let mut tensor_us = 0;
     for (id, (key, input_dtype)) in selected.into_iter().enumerate() {
         let info = inspection
             .metadata
             .info(&key)
             .ok_or("missing tensor metadata")?;
+        let allocation_start = profile.then(std::time::Instant::now);
         let mut raw = vec![0; info.data_offsets.1 - info.data_offsets.0];
+        if let Some(start) = allocation_start {
+            allocation_us += start.elapsed().as_micros();
+        }
+        let read_start = profile.then(std::time::Instant::now);
         reader.seek(SeekFrom::Start(
             8 + inspection.header_bytes + info.data_offsets.0 as u64,
         ))?;
         reader.read_exact(&mut raw)?;
+        if let Some(start) = read_start {
+            read_us += start.elapsed().as_micros();
+        }
+        let tensor_start = profile.then(std::time::Instant::now);
         let retained = raw.len() / input_dtype.size_in_bytes() * dtype.size_in_bytes();
         let transfer = move || -> Result<Tensor> {
             if input_dtype == dtype {
@@ -243,14 +421,18 @@ fn load_from(
             transfer()?
         };
         let remapped = remapper.remap_key(&key);
-        let clean = remapped
-            .strip_prefix("vae.")
-            .or_else(|| remapped.strip_prefix("model.diffusion_model."))
-            .or_else(|| remapped.strip_prefix("transformer."))
-            .unwrap_or(&remapped);
+        let clean = clean_weight_name(&remapped);
         if tensors.insert(clean.to_owned(), tensor).is_some() {
             return Err("duplicate remapped tensor key".into());
         }
+        if let Some(start) = tensor_start {
+            tensor_us += start.elapsed().as_micros();
+        }
+    }
+    if profile {
+        println!(
+            "profile_weight_cpu payload_bytes={total} allocation_us={allocation_us} read_us={read_us} tensor_us={tensor_us}"
+        );
     }
     println!(
         "stage={} weight_payload_bytes={total}",
@@ -276,6 +458,36 @@ fn load_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn uncached_verification_hashes_unaligned_file_tail() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let bytes = std::fs::read(&path)?;
+        assert_ne!(bytes.len() % 4096, 0);
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        verify_with_io(&path, bytes.len() as u64, &expected, true)?;
+        assert!(verify_with_io(&path, bytes.len() as u64, "invalid", true).is_err());
+        Ok(())
+    }
+    #[test]
+    fn cache_budget_counts_retained_bf16_bytes_and_rejects_missing_blocks() {
+        let header = r#"{"model.diffusion_model.transformer_blocks.0.w":{"dtype":"F32","shape":[3],"data_offsets":[0,12]},"model.diffusion_model.transformer_blocks.1.w":{"dtype":"BF16","shape":[2],"data_offsets":[12,16]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        bytes.extend([0u8; 16]);
+        let metadata = aster_core::model::inspect(&mut std::io::Cursor::new(bytes)).unwrap();
+        let mut checkpoint = BlockFile {
+            file: std::sync::Mutex::new(File::open(std::env::current_exe().unwrap()).unwrap()),
+            metadata,
+            group_limit: 6,
+        };
+        assert_eq!(checkpoint.max_block_bytes(2).unwrap(), 6);
+        assert!(checkpoint.max_block_bytes(3).is_err());
+        assert!(checkpoint.max_block_bytes(1).is_err());
+        checkpoint.group_limit = 5;
+        assert!(checkpoint.max_block_bytes(2).is_err());
+    }
+
     #[test]
     fn disk_groups_partition_shared_and_indexed_weights() {
         let block = Scope::Block("model.diffusion_model.transformer_blocks.1.".into());

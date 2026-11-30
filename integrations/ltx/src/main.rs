@@ -1,9 +1,15 @@
 use candle_core::{Device, Tensor};
+mod action_data;
+mod attention_lora;
 mod cotracker_features;
 mod cotracker_pair;
 mod davis;
 mod depth_teacher;
 mod inference;
+mod lora;
+mod lora_train;
+#[cfg(feature = "cuda")]
+mod packed_weights;
 mod prefetch;
 mod quality;
 mod qwen_teacher;
@@ -11,6 +17,8 @@ mod reference;
 mod restore;
 mod stream_t5;
 mod telemetry;
+#[cfg(feature = "cuda")]
+mod transfer_probe;
 mod vae_half;
 mod weights;
 
@@ -68,6 +76,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "davis-iou" => return davis::run(rest),
             "teacher-target" => return restore::prepare(rest),
             "restore-glance" => return restore::run(rest),
+            "prepare-actions" => return action_data::prepare(rest),
+            "review-actions" => return action_data::review(rest),
+            "train-lora" => return lora_train::run(rest),
             "control" => return reference::controlled::run(rest),
             "control-export" => return reference::controlled::export(rest),
             _ => {}
@@ -87,12 +98,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut seed = 42;
         let mut profile = None;
         let mut image = None;
+        let mut adapter = None;
+        let mut scale = None;
+        let mut width = None;
+        let mut height = None;
+        let mut encoding_quality = aster_core::mp4::Quality::default();
         let mut seen = std::collections::HashSet::new();
         for pair in args[9..].as_chunks::<2>().0 {
             if !seen.insert(&pair[0]) {
                 return Err("duplicate worker option".into());
             }
             match pair[0].as_str() {
+                "--lora" if args[0] == "quality" => adapter = Some(pair[1].as_str()),
+                "--lora-scale" if args[0] == "quality" => scale = Some(pair[1].parse::<f64>()?),
+                "--width" if args[0] == "quality" => width = Some(pair[1].parse()?),
+                "--height" if args[0] == "quality" => height = Some(pair[1].parse()?),
+                "--quality" if args[0] == "quality" => encoding_quality = pair[1].parse()?,
                 "--frames" => frames = pair[1].parse()?,
                 "--events" if args[0] == "sequence" => events = pair[1].parse()?,
                 "--seed" if args[0] == "sequence" || args[0] == "quality" => {
@@ -127,14 +148,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("frame count conflicts with quality profile".into());
             }
+            let export = aster_core::mp4::ExportOptions::new(width, height, encoding_quality)?;
+            lora::configure(adapter, scale, profile)?;
             return quality::generate(
                 &args[2],
                 args[4].as_ref(),
                 args[6].as_ref(),
                 args[8].as_ref(),
                 profile,
-                seed,
-                image,
+                quality::Options {
+                    seed,
+                    image,
+                    export,
+                },
             );
         }
         if args[0] == "sequence" {

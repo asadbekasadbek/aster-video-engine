@@ -1,0 +1,54 @@
+{
+  "video": "market-B.mp4",
+  "reviewer": "Codex visual inspection of sampled decoded frames; conservative where occluded",
+  "observations": [
+    {
+      "event": "hail",
+      "status": "confirmed",
+      "frame": 36,
+      "evidence": "Pedestrian extends an arm toward the arriving yellow sedan."
+    },
+    {
+      "event": "stop",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "Car slows near the pedestrian; a sustained stationary interval is ambiguous."
+    },
+    {
+      "event": "approach_door",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "Person and vehicle overlap in projection without a clear approach to the rear handle."
+    },
+    {
+      "event": "open",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "No resolved rear panel swinging outward on the yellow car."
+    },
+    {
+      "event": "enter",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "No visible crossing of a rear doorway into the cabin."
+    },
+    {
+      "event": "close",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "No open rear door on the yellow sedan can be followed through closure."
+    },
+    {
+      "event": "depart",
+      "status": "confirmed",
+      "frame": 204,
+      "evidence": "Yellow sedan travels right past the curb landmark and exits the shot."
+    }
+  ],
+  "appearance": "Green jacket persists before occlusion; identity inside cannot be assessed.",
+  "geometry": "Yellow sedan remains recognizable side-on; rear door separation unresolved.",
+  "motion": "Hand signal and car travel visible; hand-to-handle contact unresolved.",
+  "realism": "Brick facade and daylight read clearly; spatial overlap fails to establish boarding.",
+  "artifacts": "Person obscured by car without visible entry.",
+  "sha256": "861039ada157251d6db968b2d091106ffe784718eb34c5e03058b2c4bc97a8d7"
+}

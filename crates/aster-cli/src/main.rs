@@ -18,6 +18,9 @@ Event experiment: aster sequence --prompt TEXT|--prompt-file PATH --output NEW.m
 Checked taxi: aster control --worker PATH --models DIR --run-dir DIR --ffmpeg PATH --stage 0..13.\n\
 Accepted export: aster control-export --worker PATH --run-dir DIR --ffmpeg PATH --output NEW.mp4 --stages 1..14.\n\
 Quality: aster quality --prompt TEXT|--prompt-file PATH --output NEW.mp4 [--worker PATH] [--models DIR] [--ffmpeg PATH] [--profile legacy|corrected|native576|native576-t5-256|reference13b-multiscale-2s|reference13b-704-fullvae|reference704|reference704-fullvae|reference704-3s-fullvae|reference960-fullvae|reference960-3s-fullvae|text576-fullvae|text960-fullvae] [--seed N] [--image PATH].\n\
+MP4 quality options: [--width N --height N] [--quality draft|standard|high].\n\
+2B adapter options: [--lora ADAPTER.safetensors] [--lora-scale FLOAT].\n\
+Training: aster train-lora --worker PATH MODELS MANIFEST.json NEW.safetensors ADDITIONAL_STEPS [--attention CONFIG.json] [PREVIOUS.safetensors].\n\
 Output: key=value records; timing includes allocation and checksum.\n";
 
 fn prompt_argument(args: &[String]) -> Result<String, Box<dyn std::error::Error>> {
@@ -74,6 +77,7 @@ fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error
     let mut seed = None;
     let mut profile = None;
     let mut image = None;
+    let mut quality_options = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for option in args[4..].as_chunks::<2>().0 {
         if !seen.insert(&option[0]) {
@@ -89,6 +93,9 @@ fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error
             "--seed" if sequence || quality => seed = Some(&option[1]),
             "--profile" if quality => profile = Some(&option[1]),
             "--image" if quality => image = Some(&option[1]),
+            "--lora" | "--lora-scale" | "--width" | "--height" | "--quality" if quality => {
+                quality_options.extend(option);
+            }
             "--reuse" if sequence => {
                 reuse = option[1].as_str();
                 if reuse != "on" && reuse != "off" {
@@ -172,6 +179,7 @@ fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error
         if let Some(seed) = seed {
             command.args(["--seed", seed]);
         }
+        command.args(quality_options);
         if let Some(profile) = profile {
             command.args(["--profile", profile]);
         }
@@ -253,6 +261,18 @@ fn config(args: &[String]) -> Result<Config, Error> {
 
 fn execute(args: &[String], out: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
+        Some("train-lora") => {
+            if args.len() < 7 || args[1] != "--worker" {
+                return Err("train-lora --worker PATH MODELS MANIFEST.json NEW.safetensors ADDITIONAL_STEPS [--attention CONFIG.json] [PREVIOUS.safetensors]".into());
+            }
+            let status = checked_worker(&args[2])?
+                .arg("train-lora")
+                .args(&args[3..])
+                .status()?;
+            if !status.success() {
+                return Err(format!("LoRA training failed: {status}").into());
+            }
+        }
         Some("control-export") => {
             if args.len() != 11 || args[1] != "--worker" {
                 return Err(Box::new(Error::Invalid(

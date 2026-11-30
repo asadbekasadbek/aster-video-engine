@@ -1,0 +1,52 @@
+{
+  "date": "2026-11-16",
+  "gpu": "NVIDIA GeForce RTX 4070, 610.88, 8.9",
+  "ffmpeg": "ffmpeg version n6.0-32-gd4a7a6e7fa-20230804 Copyright (c) 2000-2023 the FFmpeg developers",
+  "rust": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "artifact_hashes": [
+    {
+      "file": "worker.exe",
+      "sha256": "c430d1788b8325164c80fb3cf10437f3b3586e27d3edef42bd6a23a594202bbf"
+    },
+    {
+      "file": "aster-ltx.exe",
+      "sha256": "a69d816071d5eb197eca22a386ef01bfb49d910c6f7222c63d23d720f3c42421"
+    },
+    {
+      "file": "cli-C1.safetensors",
+      "sha256": "a8e3f0bf102398e9a52fdf81a8eaf42a4edabf58a7529a7693db94267cd2b499"
+    },
+    {
+      "file": "repeat-C1.safetensors",
+      "sha256": "a8e3f0bf102398e9a52fdf81a8eaf42a4edabf58a7529a7693db94267cd2b499"
+    },
+    {
+      "file": "repeat-C4.safetensors",
+      "sha256": "43b78c9e09fadc64c929a0f90ca20c12e1bfeb74d14a18157d56256edea3a337"
+    },
+    {
+      "file": "C4-continuous.safetensors",
+      "sha256": "43b78c9e09fadc64c929a0f90ca20c12e1bfeb74d14a18157d56256edea3a337"
+    },
+    {
+      "file": "C4.safetensors",
+      "sha256": "4ece981905486686849d210dc836c34aaea81cd3e23082deaec7e678f4d3c83e"
+    },
+    {
+      "file": "C1.safetensors",
+      "sha256": "1dcd44713bee1a57d5d851d0993fe06502f8a3e5aaf4b303892a968ad7e5c54e"
+    },
+    {
+      "file": "Bmatched4.safetensors",
+      "sha256": "c1e48c097201746d19a6d1773699f3b554b10c08a67a15797813ad94b0dfb2b1"
+    },
+    {
+      "file": "tokenizer.json",
+      "sha256": "d2acde0d8d71dd30a711834b07781b9c89feaac33fd332f60507699282740066"
+    },
+    {
+      "file": "ffmpeg.exe",
+      "sha256": "b39907869c4b33e0fb47c8c8044e65d83f66cc71a416bb6f2fb8ce943aea5eb2"
+    }
+  ]
+}

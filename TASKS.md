@@ -135,4 +135,56 @@ World/door/taxi action control, long clips and efficiency optimization are defer
 
 - [x] Local 13B Dev trial: decode 25 frames at 704x384 from the same portrait and seed as a fresh 2B control, record measured resources, inspect the frames.
 
-- [ ] Generate one 2.000s 13B Dev portrait with the 0.9.8 spatial upscaler and both guidance passes. Decode all 48 output frames and inspect motion/detail.
+- [x] Accepted 13B Dev quality baseline: artifacts/portrait-20261111-224425.mp4. Its sidecar records the multiscale profile and upscaler; ffprobe decoded all 48 frames. User accepted the visual quality.
+
+- [x] Profile the small 2B image-to-video workload and trial one change at a time. Compare all decoded RGB frames against its fixed control. Preserve the accepted 13B MP4 without running 13B.
+
+## 2026-11-15 — 2B LoRA
+- [x] Confirm streamed BF16 projections, differentiable low-rank branch and flow target. Validate compatible adapter layout and scale.
+- [x] Train on permissioned local video and caption with three measured CUDA optimizer steps. Save and resume with identical final tensors.
+- [x] Decode baseline, scale-zero and adapted MP4s. Compare frame hashes at fixed prompt/seed. Record resource use and deeper fine-tuning feasibility in docs/ltx-lora.md.
+- [ ] Evaluate generalization on held-out video subjects; expand attention-layer support only after validating backward and memory for those layers.
+
+## 2026-11-15 — last-block attention LoRA
+
+- [x] Read installed 2B/13B headers for all four projection names and dimensions. Add opt-in v2 loader, training and scale to existing streamed quality path.
+- [x] Run CUDA backward on two real clips with batch 2, accumulation 2. Record finite gradients and SGD updates from all four projections. Reload checkpoint and generate three adapted MP4s.
+- [x] Review paired held-out human and swan frames. Document action failure and limitations in docs/attention-lora.md.
+- [x] CUDA finite differences, uninterrupted-vs-resumed integration, scale-zero parity and 13B inference regression passed.
+
+### Held-out action follow-up
+
+- [x] Test a full-body hand raise against the frozen three-step silk adapter. Pair adapter scale 1 with the base at seeds 131 and 257. Require the same visible person to move the right hand from beside the body to above the head. Count framing failures separately; inspect every decoded frame before scoring.
+
+- [x] Acceptance audit: check that selecting only K with non-unit alpha/r and inference scale changes only K and preserves all original cached weights. Run the complete workspace and CUDA worker suites including opt-in hardware and codec tests.
+
+### Multi-block 2B action experiment
+
+- [x] Train and resume blocks 24 and 27 with all four attention projections on real CUDA; keep frozen intervening blocks in the backward path.
+- [x] Group eight training windows and four held-out windows by source and scene; check actual sampled frame count.
+- [x] Generate two independent scenarios per arm for base, published last-block and multi-block LoRA and assess seven visible actions.
+- [ ] Demonstrate the entire hail, stop, rear door, boarding and departure sequence on held-out scenes.
+
+- [x] Repeat continuous vs resumed training on the current runtime for both selected-block and legacy adapters. Run both full suites, decode the MP4 comparisons, archive visual review JSON and timings.
+- [ ] Explain cross-session byte drift against the preserved historical checkpoints. Repeating the older executable under the current runtime reproduces the new first step.
+- [ ] Compare timestamped references with the existing first-frame control using licensed continuous rear-door transitions, measuring only generated intermediate motion.
+
+### MP4 output settings
+
+- [x] Add exact width and height and three compression levels to the quality CLI. Probe native portrait and resized outputs from real 2B inference and check the encoded H.264 CRF.
+
+### Performance follow-up
+
+- [x] Profile existing 2B flags on matched short clips, check the VRAM budget tradeoff at 544×960 and compare decoded frames.
+- [x] Benchmark two-group timestep modulation versus dense time on 544×960 and check decoded parity on a second scene.
+- [x] Test CUDA fused self-attention softmax and streaming spatial VAE assembly independently against the same 2B control. Measure stage time, VRAM, RAM and decoded RGB across three rounds and a second scene. [Results](docs/attention-vae-benchmark.md)
+- [ ] Profile attention, MLP and modulation within DiT blocks and benchmark a full-attention kernel alternative.
+- [ ] Capture stage hashes to isolate the intermittent caption-cache discrepancy.
+- [x] Compare cold 2B HDD/NVMe startup, buffered startup, whole-volume reads and decoded parity. [Results](docs/disk-transfer-benchmark.md)
+- [x] Measure serial, copy-first and compute-first CUDA submission with real next-block BF16 data and verify CUDA output and decoded parity on 704×384 and 544×960. [Results](docs/disk-transfer-benchmark.md#перекрытие-ram--vram)
+- [x] Measure full-generation CUDA prefetch with persistent pinned buffers and actual consumption of staged GPU weights. Keep preparation time and VRAM overhead in the comparison. [Results](docs/13b-weight-optimization.md)
+- [x] Collect a separate trace of the 13B Dev quality baseline and reproduce the historical decoded frames. [Protocol](docs/13b-stg-prefix-benchmark.md)
+- [x] Compare opt-in positive/STG prefix reuse against that matched 13B Dev control, with executed blocks, stage times, memory peaks and decoded RGB. [Results](docs/13b-stg-prefix-benchmark.md)
+- [x] Reuse each loaded block across CFG/STG branches in the same 13B diffusion step and reproduce the accepted RGB. [Method](docs/13b-weight-optimization.md)
+- [x] Compare aligned packed BF16 reads and single uploads against the layerwise control. Check real 2B and 13B RGB parity. [Method](docs/13b-weight-optimization.md)
+- [x] Repeat the 544×960 cache-budget comparison across three rounds and test the currently supported 256-query slice against the 512-query control.

@@ -1,0 +1,54 @@
+{
+  "video": "station-A.mp4",
+  "reviewer": "Codex visual inspection of sampled decoded frames; conservative where occluded",
+  "observations": [
+    {
+      "event": "hail",
+      "status": "confirmed",
+      "frame": 36,
+      "evidence": "The arm of the person in red rises from their side above shoulder level."
+    },
+    {
+      "event": "stop",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "Sedan keeps changing size and position relative to the curb."
+    },
+    {
+      "event": "approach_door",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "Pedestrian walks along the pavement; no verified approach to the yellow rear door."
+    },
+    {
+      "event": "open",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "A separate dark shape near the white car cannot establish opening of the yellow taxi."
+    },
+    {
+      "event": "enter",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "Person remains visible on pavement while yellow sedan passes."
+    },
+    {
+      "event": "close",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "No open rear door on the yellow sedan can be followed through closure."
+    },
+    {
+      "event": "depart",
+      "status": "unconfirmed",
+      "frame": null,
+      "evidence": "Relative distance increases as framing changes; distinct post-stop departure is ambiguous."
+    }
+  ],
+  "appearance": "Red jacket persists; distant face lacks identifying detail.",
+  "geometry": "Yellow sedan remains recognizable; relative scale varies strongly.",
+  "motion": "Arm raise is readable; pedestrian walks away as car approaches.",
+  "realism": "Daylight and station perspective plausible; vehicle interaction is spatially incoherent.",
+  "artifacts": "Dark upright shape materializes by the other car.",
+  "sha256": "41c40f3dac7256e785f05603b87fdba5447f63b32ba4cc1f88ac92b197abbaa9"
+}

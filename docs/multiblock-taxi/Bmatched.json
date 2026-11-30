@@ -1,0 +1,1 @@
+{"blocks":[27],"rank":8,"alpha":8,"learning_rate":0.05,"targets":["to_q","to_k","to_v","to_out.0"],"batch_size":1,"gradient_accumulation":2}

@@ -1,6 +1,6 @@
 //! Exact self attention in query slices: each query still sees all image tokens.
 use candle_core::{D, DType, Result, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear_b, ops::softmax};
+use candle_nn::{Linear, Module, VarBuilder, linear_b, ops};
 use candle_video::models::ltx_video::ltx_transformer::{RmsNorm, apply_rotary_emb};
 
 #[derive(Clone, Debug)]
@@ -13,8 +13,9 @@ pub struct SelfAttention {
     nk: RmsNorm,
     heads: usize,
     dim: usize,
+    query_chunk: usize,
 }
-fn attend(q: &Tensor, k: &Tensor, v: &Tensor, chunk: usize) -> Result<Tensor> {
+fn attend(q: &Tensor, k: &Tensor, v: &Tensor, chunk: usize, fused: bool) -> Result<Tensor> {
     let (_, _, len, dim) = q.dims4()?;
     let kt = k.transpose(2, 3)?;
     let scale = (1f32 / (dim as f32).sqrt()) as f64;
@@ -25,7 +26,12 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, chunk: usize) -> Result<Tensor> {
             .contiguous()?
             .matmul(&kt)?
             .affine(scale, 0.)?;
-        parts.push(softmax(&scores, D::Minus1)?.matmul(v)?);
+        let probabilities = if fused {
+            ops::softmax_last_dim(&scores)?
+        } else {
+            ops::softmax(&scores, D::Minus1)?
+        };
+        parts.push(probabilities.matmul(v)?);
     }
     Tensor::cat(&parts, 2)
 }
@@ -48,12 +54,22 @@ impl SelfAttention {
             nk: RmsNorm::new(n, 1e-5, true, vb.pp("norm_k"))?,
             heads,
             dim,
+            query_chunk: match std::env::var("ASTER_ATTENTION_QUERY_CHUNK").as_deref() {
+                Ok("256") => 256,
+                Ok("512") | Err(std::env::VarError::NotPresent) => 512,
+                _ => candle_core::bail!("ASTER_ATTENTION_QUERY_CHUNK must be 256 or 512"),
+            },
         })
     }
     pub fn projected_values(&self, x: &Tensor) -> Result<Tensor> {
         self.out.forward(&self.v.forward(x)?)
     }
-    pub fn forward(&self, x: &Tensor, rope: Option<(&Tensor, &Tensor)>) -> Result<Tensor> {
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        rope: Option<(&Tensor, &Tensor)>,
+        fused_softmax: bool,
+    ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let mut q = self.nq.forward(&self.q.forward(x)?)?;
         let mut k = self.nk.forward(&self.k.forward(x)?)?;
@@ -67,7 +83,13 @@ impl SelfAttention {
                 .contiguous()?
                 .to_dtype(DType::F32)
         };
-        let y = attend(&split(q)?, &split(k)?, &split(self.v.forward(x)?)?, 512)?;
+        let y = attend(
+            &split(q)?,
+            &split(k)?,
+            &split(self.v.forward(x)?)?,
+            self.query_chunk,
+            fused_softmax,
+        )?;
         self.out.forward(
             &y.to_dtype(x.dtype())?
                 .transpose(1, 2)?
@@ -87,19 +109,80 @@ mod tests {
             .reshape((1, 2, 7, 3))?;
         let k = q.sqr()?;
         let v = q.sin()?;
-        let dense = softmax(
+        let dense = ops::softmax(
             &q.matmul(&k.transpose(2, 3)?)?
                 .affine(1. / 3f64.sqrt(), 0.)?,
             D::Minus1,
         )?
         .matmul(&v)?;
         assert!(
-            (attend(&q, &k, &v, 3)? - dense)?
+            (attend(&q, &k, &v, 3, false)? - dense)?
                 .abs()?
                 .max_all()?
                 .to_scalar::<f32>()?
                 < 1e-5
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "teacher-cuda")]
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn cuda_fused_softmax_matches_reference() -> Result<()> {
+        let device = candle_core::Device::new_cuda(0)?;
+        let q = Tensor::arange(0u32, 2 * 519 * 64, &device)?
+            .to_dtype(DType::F32)?
+            .affine(0.061, -1.)?
+            .sin()?
+            .reshape((1, 2, 519, 64))?;
+        let k = q.affine(1.3, 2.)?.cos()?;
+        let v = q.affine(-4.2, 0.1)?.sin()?;
+        let reference = attend(&q, &k, &v, 256, false)?;
+        let fused = attend(&q, &k, &v, 256, true)?;
+        assert!(
+            (&reference - &fused)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?
+                < 2e-6
+        );
+        assert!(
+            fused
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "teacher-cuda")]
+    #[test]
+    #[ignore = "CUDA benchmark for the 544x960 attention shape"]
+    fn cuda_attention_5100_measurement() -> Result<()> {
+        let device = candle_core::Device::new_cuda(0)?;
+        let shape = (1, 32, 5100, 64);
+        let q = Tensor::arange(0u32, 32 * 5100 * 64, &device)?
+            .to_dtype(DType::F32)?
+            .affine(0.061, -1.)?
+            .sin()?
+            .reshape(shape)?;
+        let k = q.affine(1.3, 2.)?.cos()?;
+        let v = q.affine(-4.2, 0.1)?.sin()?;
+        for fused in [false, true] {
+            attend(&q, &k, &v, 512, fused)?;
+        }
+        for fused in [false, true, true, false, false, true] {
+            device.synchronize()?;
+            let start = std::time::Instant::now();
+            let output = attend(&q, &k, &v, 512, fused)?;
+            device.synchronize()?;
+            println!(
+                "attention_kernel fused={fused} elapsed_us={}",
+                start.elapsed().as_micros()
+            );
+            assert_eq!(output.dims4()?, shape);
+        }
         Ok(())
     }
 }

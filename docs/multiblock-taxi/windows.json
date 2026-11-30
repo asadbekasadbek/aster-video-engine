@@ -1,0 +1,122 @@
+[
+  {
+    "video": "../controlled-taxi-v2-20261003/stage-01.mp4",
+    "scene": "aster-blue-jacket-taxi",
+    "split": "train",
+    "rights": "Local Aster generated video, local research",
+    "source": "Aster controlled taxi 2026-10-03",
+    "start_seconds": 0.45,
+    "sample_fps": 8,
+    "caption": "A man in a blue jacket raises his right arm beside a yellow car."
+  },
+  {
+    "video": "army.ogv",
+    "scene": "1946-airfield-and-motorcade",
+    "split": "train",
+    "rights": "US Army Signal Corps official footage; Commons public-domain record source-1.json",
+    "source": "File:Eisenhower Visits Patton's Grave, Luxembourg, 1946-09-28-ADC-6219.ogv",
+    "start_seconds": 54.4,
+    "sample_fps": 6,
+    "caption": "A man walks toward the rear passenger door of a parked dark sedan."
+  },
+  {
+    "video": "army.ogv",
+    "scene": "1946-airfield-and-motorcade",
+    "split": "train",
+    "rights": "US Army Signal Corps official footage; Commons public-domain record source-1.json",
+    "source": "File:Eisenhower Visits Patton's Grave, Luxembourg, 1946-09-28-ADC-6219.ogv",
+    "start_seconds": 56.55,
+    "sample_fps": 6,
+    "caption": "A man bends at the waist and moves through the open rear doorway of a sedan."
+  },
+  {
+    "video": "../controlled-taxi-v2-20261003/stage-02.mp4",
+    "scene": "aster-blue-jacket-taxi",
+    "split": "train",
+    "rights": "Local Aster generated video, local research",
+    "source": "Aster controlled taxi 2026-10-03",
+    "start_seconds": 0.3,
+    "sample_fps": 8,
+    "caption": "The side of the yellow car moves behind a man who is standing at the curb."
+  },
+  {
+    "video": "army.ogv",
+    "scene": "1946-airfield-and-motorcade",
+    "split": "train",
+    "rights": "US Army Signal Corps official footage; Commons public-domain record source-1.json",
+    "source": "File:Eisenhower Visits Patton's Grave, Luxembourg, 1946-09-28-ADC-6219.ogv",
+    "start_seconds": 59,
+    "sample_fps": 5,
+    "caption": "A standing man holds the rear passenger door while a hand reaches out from inside the car."
+  },
+  {
+    "video": "army.ogv",
+    "scene": "1946-airfield-and-motorcade",
+    "split": "train",
+    "rights": "US Army Signal Corps official footage; Commons public-domain record source-1.json",
+    "source": "File:Eisenhower Visits Patton's Grave, Luxembourg, 1946-09-28-ADC-6219.ogv",
+    "start_seconds": 105,
+    "sample_fps": 6,
+    "caption": "A dark car approaches along the road in an archival black and white shot."
+  },
+  {
+    "video": "doe.webm",
+    "scene": "doe-test-drive",
+    "split": "train",
+    "rights": "US Department of Energy official footage; Commons public-domain record source-0.json",
+    "source": "File:Dr. Dave Danielson Test Drives a Fuel Cell Electric Vehicle.webm",
+    "start_seconds": 5.1,
+    "sample_fps": 6,
+    "caption": "A silver car passes the stationary camera and drives out of the frame."
+  },
+  {
+    "video": "army.ogv",
+    "scene": "1946-airfield-and-motorcade",
+    "split": "train",
+    "rights": "US Army Signal Corps official footage; Commons public-domain record source-1.json",
+    "source": "File:Eisenhower Visits Patton's Grave, Luxembourg, 1946-09-28-ADC-6219.ogv",
+    "start_seconds": 56,
+    "sample_fps": 4,
+    "caption": "A passenger approaches the open rear door, leans down and enters the dark car."
+  },
+  {
+    "video": "hinge.ogv",
+    "scene": "tang-lab-door",
+    "split": "validation",
+    "rights": "CC BY 3.0; Tang et al. 2013, DOI 10.1371/journal.pone.0066663, Movie S3; extracted windows; see door-source.json",
+    "source": "PLOS ONE DOI:10.1371/journal.pone.0066663.s003",
+    "start_seconds": 8,
+    "sample_fps": 4,
+    "caption": "A laboratory hinged door and a moving manikin are visible from several viewpoints."
+  },
+  {
+    "video": "../attention-2b/heldout-wave-v1/131-base.mp4",
+    "scene": "blue-shirt-plain-wall",
+    "split": "validation",
+    "rights": "Aster local generated clip; local research",
+    "source": "Aster heldout-wave-v1 seed 131",
+    "start_seconds": 0.4,
+    "sample_fps": 16,
+    "caption": "The woman in a blue shirt raises her right hand."
+  },
+  {
+    "video": "market-anchor.mp4",
+    "scene": "heldout-market",
+    "split": "test",
+    "rights": "Aster local generated clip; local research",
+    "source": "Aster new environment market",
+    "start_seconds": 0,
+    "sample_fps": 16,
+    "caption": "A person wearing green waits outside the brick building."
+  },
+  {
+    "video": "station-anchor.mp4",
+    "scene": "heldout-station",
+    "split": "test",
+    "rights": "Aster local generated clip; local research",
+    "source": "Aster new environment station",
+    "start_seconds": 0,
+    "sample_fps": 16,
+    "caption": "A person in a red jacket faces an approaching yellow car."
+  }
+]
