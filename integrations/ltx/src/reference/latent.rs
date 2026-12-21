@@ -117,11 +117,46 @@ pub fn dev_sigmas() -> Vec<f32> {
 }
 
 #[derive(Default)]
-pub struct DenoiseOptions {
+pub struct DenoiseOptions<'a> {
     pub dev: bool,
     pub grouped_timesteps: bool,
     pub fused_softmax: bool,
     pub probe_h2d: bool,
+    pub keyframes: &'a [(usize, Tensor)],
+}
+
+pub(super) fn timed_tokens(
+    keyframes: &[(usize, Tensor)],
+    frames: usize,
+    [height, width]: [usize; 2],
+    device: &Device,
+) -> Result<Option<(Tensor, Tensor)>> {
+    if keyframes.is_empty() {
+        return Ok(None);
+    }
+    let mut previous = 0;
+    let mut tokens = Vec::with_capacity(keyframes.len());
+    let mut positions = Vec::with_capacity(keyframes.len());
+    let spatial = inference::coordinates(1, height, width, 24, device)?;
+    for (frame, image) in keyframes {
+        if *frame <= previous || *frame >= frames || image.dims() != [1, 128, 1, height, width] {
+            return Err(
+                "keyframes must have ordered nonzero frame indices and single-image latents".into(),
+            );
+        }
+        previous = *frame;
+        let offset = Tensor::new(&[*frame as f32 / 24.0, 0.0, 0.0], device)?;
+        positions.push(spatial.broadcast_add(&offset)?);
+        tokens.push(LtxPipeline::pack_latents(
+            &image.to_device(device)?.to_dtype(DType::F32)?,
+            1,
+            1,
+        )?);
+    }
+    Ok(Some((
+        Tensor::cat(&tokens, 1)?,
+        Tensor::cat(&positions, 1)?,
+    )))
 }
 
 pub fn denoise_model(
@@ -129,13 +164,14 @@ pub fn denoise_model(
     device: &Device,
     rng: &mut Pcg32,
     size: [usize; 2],
-    options: DenoiseOptions,
+    options: DenoiseOptions<'_>,
 ) -> Result<Tensor> {
     let DenoiseOptions {
         dev,
         grouped_timesteps,
         fused_softmax,
         probe_h2d,
+        keyframes,
     } = options;
     inference::validate_frames(request.frames)?;
     if !supports_reference_size(size) {
@@ -194,7 +230,7 @@ pub fn denoise_model(
     let h = size[0] / 32;
     let w = size[1] / 32;
     let mut latents = LtxPipeline::pack_latents(&rng.randn((1, 128, f, h, w), device)?, 1, 1)?;
-    let reference = request
+    let mut reference = request
         .reference
         .map(|r| -> Result<Tensor> {
             if r.dims().len() != 5
@@ -217,12 +253,28 @@ pub fn denoise_model(
     if let Some(r) = &reference {
         latents = preserve_prefix(&latents, r)?;
     }
+    let mut coords = inference::coordinates(f, h, w, 24, device)?;
+    // Later stills are independent conditioning tokens, not causal video latents.
+    let extra_tokens = if let Some((extra, positions)) =
+        timed_tokens(keyframes, request.frames, [h, w], device)?
+    {
+        let extra_tokens = extra.dim(1)?;
+        coords = Tensor::cat(&[positions, coords], 1)?;
+        latents = Tensor::cat(&[&extra, &latents], 1)?;
+        reference = Some(match reference {
+            Some(prefix) => Tensor::cat(&[extra, prefix], 1)?,
+            None => extra,
+        });
+        extra_tokens
+    } else {
+        0
+    };
+    let sequence = latents.dim(1)?;
     let frozen_tokens = reference
         .as_ref()
         .map(|r| r.dim(1))
         .transpose()?
         .unwrap_or(0);
-    let coords = inference::coordinates(f, h, w, 24, device)?;
     let embeddings = request.text.0.to_device(device)?.to_dtype(DType::BF16)?;
     let mask = request.text.1.to_device(device)?.to_dtype(DType::BF16)?;
     let mut frozen_error = 0_f32;
@@ -236,9 +288,9 @@ pub fn denoise_model(
             }
         } else {
             dense_time = if reference.is_some() {
-                let mut times = vec![t; f * h * w];
+                let mut times = vec![t; sequence];
                 times[..frozen_tokens].fill(0.0);
-                Tensor::from_vec(times, (1, f * h * w), device)?
+                Tensor::from_vec(times, (1, sequence), device)?
             } else {
                 Tensor::full(t, (1,), device)?
             };
@@ -277,9 +329,13 @@ pub fn denoise_model(
     device.synchronize()?;
     println!(
         "transformer_forwards={forwards} processed_tokens={} frozen_tokens_per_step={} frozen_max_abs_error={frozen_error} skipped_transformer_forwards=0",
-        forwards * f * h * w,
+        forwards * sequence,
         frozen_tokens
     );
+    if extra_tokens > 0 {
+        println!("keyframe_conditioning_tokens={extra_tokens} removed_before_vae=true");
+        latents = latents.narrow(1, extra_tokens, sequence - extra_tokens)?;
+    }
     Ok(LtxPipeline::unpack_latents(&latents, f, h, w, 1, 1)?.to_device(&Device::Cpu)?)
 }
 
@@ -306,5 +362,37 @@ mod tests {
             [7., 8., 7., 7., 7., 7.]
         );
         assert!(preserve_prefix(&r, &r).is_err());
+    }
+
+    #[test]
+    fn later_images_keep_pixel_times_and_do_not_replace_video_tokens() -> Result<()> {
+        let dev = &Device::Cpu;
+        let a = Tensor::full(2_f32, (1, 128, 1, 1, 2), dev)?;
+        let b = Tensor::full(3_f32, (1, 128, 1, 1, 2), dev)?;
+        let (tokens, coords) = timed_tokens(&[(2, a.clone()), (7, b)], 9, [1, 2], dev)?
+            .ok_or("missing timed tokens")?;
+        assert_eq!(
+            coords.squeeze(0)?.to_vec2::<f32>()?,
+            [
+                vec![2. / 24., 0., 0.],
+                vec![2. / 24., 0., 32.],
+                vec![7. / 24., 0., 0.],
+                vec![7. / 24., 0., 32.],
+            ]
+        );
+        let video = Tensor::ones((1, 4, 128), DType::F32, dev)?;
+        let combined = Tensor::cat(&[tokens.clone(), video.clone()], 1)?;
+        let update = preserve_prefix(&combined.affine(2., 1.)?, &tokens)?;
+        assert_eq!(
+            update.narrow(1, 0, 4)?.sum_all()?.to_scalar::<f32>()?,
+            1280.
+        );
+        assert_eq!(
+            update.narrow(1, 4, 4)?.sum_all()?.to_scalar::<f32>()?,
+            1536.
+        );
+        assert!(timed_tokens(&[(0, a.clone())], 9, [1, 2], dev).is_err());
+        assert!(timed_tokens(&[(9, a)], 9, [1, 2], dev).is_err());
+        Ok(())
     }
 }

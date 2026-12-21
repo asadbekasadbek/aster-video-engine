@@ -1,3 +1,4 @@
+mod film;
 use aster_core::{Config, Error};
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
@@ -7,6 +8,7 @@ Usage: aster help | device | synthetic [--width N] [--height N] [--channels N] \
 [--frames N] [--seed N] [--budget-mib N]\n\
 Defaults: 64x64x4, 24 frames, seed 42, 64 MiB tensor budget.\n\
 Media test: aster demo-video NEW_PATH.y4m (320x180, 48 frames, 24 fps).\n\
+Film: aster film --image PHOTO --prompt TEXT|--prompt-file PATH --output NEW.mp4 [--motion natural|wind-left|wind-right] [--model 2b|13b] [--seconds N] [--seed N] [--worker PATH] [--ffmpeg PATH].\n\
 Model metadata: aster inspect PATH.safetensors (no inference).\n\
 Backend check: aster backend-smoke (Candle CPU matmul and autodiff).\n\
 Scene planning: aster plan --prompt TEXT | --prompt-file PATH (restricted taxi grammar).\n\
@@ -14,10 +16,12 @@ Generation: aster generate --prompt TEXT|--prompt-file PATH --output NEW.mp4 \
 [--worker PATH] [--models DIR] [--ffmpeg PATH] [--frames N] [--planner taxi-v1].\n\
 Event experiment: aster sequence --prompt TEXT|--prompt-file PATH --output NEW.mp4 \
 [--worker PATH] [--models DIR] [--ffmpeg PATH] [--frames N] [--reuse on|off] \
-[--events 0..6] [--seed N] (restricted taxi grammar; frames per segment).\n\
+[--events 0..6] [--seed N] [--cache DIR] [--edit-event N --edit-prompt TEXT] \
+(restricted taxi grammar; frames per segment).\n\
 Checked taxi: aster control --worker PATH --models DIR --run-dir DIR --ffmpeg PATH --stage 0..13.\n\
 Accepted export: aster control-export --worker PATH --run-dir DIR --ffmpeg PATH --output NEW.mp4 --stages 1..14.\n\
-Quality: aster quality --prompt TEXT|--prompt-file PATH --output NEW.mp4 [--worker PATH] [--models DIR] [--ffmpeg PATH] [--profile legacy|corrected|native576|native576-t5-256|reference13b-multiscale-2s|reference13b-704-fullvae|reference704|reference704-fullvae|reference704-3s-fullvae|reference960-fullvae|reference960-3s-fullvae|text576-fullvae|text960-fullvae] [--seed N] [--image PATH].\n\
+Geometric depth guide: aster shot-depth --worker PATH SHOT.json NEW_DIR --ffmpeg PATH.\n\
+Quality: aster quality --prompt TEXT|--prompt-file PATH --output NEW.mp4 [--worker PATH] [--models DIR] [--ffmpeg PATH] [--profile legacy|corrected|native576|native576-t5-256|reference13b-multiscale-2s|reference13b-multiscale-4s|reference13b-704-fullvae|reference13b-704-2s-fullvae|reference704|reference704-fullvae|reference704-3s-fullvae|reference960-fullvae|reference960-3s-fullvae|reference960-4s-fullvae|text576-fullvae|text960-fullvae] [--seed N] [--image PATH] [--keyframes FILE.json].\n\
 MP4 quality options: [--width N --height N] [--quality draft|standard|high].\n\
 2B adapter options: [--lora ADAPTER.safetensors] [--lora-scale FLOAT].\n\
 Training: aster train-lora --worker PATH MODELS MANIFEST.json NEW.safetensors ADDITIONAL_STEPS [--attention CONFIG.json] [PREVIOUS.safetensors].\n\
@@ -50,6 +54,26 @@ fn prompt_argument(args: &[String]) -> Result<String, Box<dyn std::error::Error>
     Ok(prompt)
 }
 
+fn resolve_ffmpeg(ffmpeg: Option<std::path::PathBuf>) -> Result<std::path::PathBuf, Error> {
+    ffmpeg
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|p| {
+                        p.join(if cfg!(windows) {
+                            "ffmpeg.exe"
+                        } else {
+                            "ffmpeg"
+                        })
+                    })
+                    .find(|p| p.is_file())
+            })
+        })
+        .ok_or(Error::BackendUnavailable(
+            "FFmpeg not found; supply --ffmpeg PATH",
+        ))
+}
+
 fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error>> {
     let sequence = mode == "sequence";
     let quality = mode == "quality";
@@ -74,6 +98,7 @@ fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error
     let mut planner = None;
     let mut reuse = "on";
     let mut events = None;
+    let mut sequence_options = Vec::new();
     let mut seed = None;
     let mut profile = None;
     let mut image = None;
@@ -90,10 +115,15 @@ fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error
             "--frames" => frames = Some(&option[1]),
             "--planner" => planner = Some(option[1].as_str()),
             "--events" if sequence => events = Some(&option[1]),
+            "--cache" | "--edit-event" | "--edit-prompt" if sequence => {
+                sequence_options.extend(option);
+            }
             "--seed" if sequence || quality => seed = Some(&option[1]),
             "--profile" if quality => profile = Some(&option[1]),
             "--image" if quality => image = Some(&option[1]),
-            "--lora" | "--lora-scale" | "--width" | "--height" | "--quality" if quality => {
+            "--lora" | "--lora-scale" | "--width" | "--height" | "--quality" | "--keyframes"
+                if quality =>
+            {
                 quality_options.extend(option);
             }
             "--reuse" if sequence => {
@@ -140,23 +170,7 @@ fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error
             "LTX worker is not built; build integrations/ltx with cuda and supply --worker PATH",
         )));
     }
-    let ffmpeg = ffmpeg
-        .or_else(|| {
-            std::env::var_os("PATH").and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|p| {
-                        p.join(if cfg!(windows) {
-                            "ffmpeg.exe"
-                        } else {
-                            "ffmpeg"
-                        })
-                    })
-                    .find(|p| p.is_file())
-            })
-        })
-        .ok_or(Error::BackendUnavailable(
-            "FFmpeg not found; supply --ffmpeg PATH",
-        ))?;
+    let ffmpeg = resolve_ffmpeg(ffmpeg)?;
     let mut command = std::process::Command::new(worker);
     command
         .args([mode, "--prompt", &prompt, "--models"])
@@ -168,6 +182,7 @@ fn generate(args: &[String], mode: &str) -> Result<(), Box<dyn std::error::Error
     }
     if sequence {
         command.args(["--reuse", reuse]);
+        command.args(sequence_options);
         if let Some(events) = events {
             command.args(["--events", events]);
         }
@@ -287,6 +302,20 @@ fn execute(args: &[String], out: &mut impl Write) -> Result<(), Box<dyn std::err
                 return Err(format!("reviewed export failed: {status}").into());
             }
         }
+        Some("shot-depth") => {
+            if args.len() != 7 || args[1] != "--worker" || args[5] != "--ffmpeg" {
+                return Err(Box::new(Error::Invalid(
+                    "shot-depth --worker PATH SHOT.json NEW_DIR --ffmpeg PATH",
+                )));
+            }
+            let status = checked_worker(&args[2])?
+                .arg("shot-depth")
+                .args(&args[3..])
+                .status()?;
+            if !status.success() {
+                return Err(format!("shot depth export failed: {status}").into());
+            }
+        }
         Some("control") => {
             if args.len() != 11
                 || args[1] != "--worker"
@@ -356,6 +385,7 @@ fn execute(args: &[String], out: &mut impl Write) -> Result<(), Box<dyn std::err
         Some("sequence") => {
             generate(&args[1..], "sequence")?;
         }
+        Some("film") => film::run(&args[1..])?,
         Some("quality") => {
             generate(&args[1..], "quality")?;
         }

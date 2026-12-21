@@ -2,7 +2,11 @@ pub mod controlled;
 pub mod latent;
 pub mod multiscale;
 mod portrait_attention;
+pub(crate) mod regional_vae;
+pub(crate) mod revision_cache;
+pub(crate) mod revision_review;
 pub mod scene;
+pub(crate) mod scene_cache;
 pub mod transformer;
 mod upscaler;
 

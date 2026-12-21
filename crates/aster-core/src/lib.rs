@@ -297,3 +297,4 @@ mod tests {
 }
 pub mod conditioning;
 pub mod continuity;
+pub mod wind;

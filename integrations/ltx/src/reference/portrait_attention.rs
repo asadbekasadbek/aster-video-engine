@@ -101,6 +101,22 @@ impl SelfAttention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_one_value_changes_queries_in_every_chunk() -> Result<()> {
+        let device = &candle_core::Device::Cpu;
+        let shape = (1, 1, 3, 1);
+        let q = Tensor::ones(shape, DType::F32, device)?;
+        let k = Tensor::zeros(shape, DType::F32, device)?;
+        let original = Tensor::zeros(shape, DType::F32, device)?;
+        let edited = Tensor::from_vec(vec![0_f32, 0., 3.], shape, device)?;
+        for (values, expected) in [(&original, 0.), (&edited, 1.)] {
+            let result = attend(&q, &k, values, 1, false)?;
+            assert_eq!(result.flatten_all()?.to_vec1::<f32>()?, [expected; 3]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn uneven_slices_match_dense_across_heads() -> Result<()> {
         let q = Tensor::arange(0u32, 42, &candle_core::Device::Cpu)?

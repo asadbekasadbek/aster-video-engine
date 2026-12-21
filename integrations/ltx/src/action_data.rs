@@ -112,6 +112,25 @@ const EVENTS: [&str; 7] = [
     "close",
     "depart",
 ];
+const BOARDING_EVENTS: [&str; 4] = ["open", "enter", "close", "depart"];
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewScope {
+    #[default]
+    HailToDepart,
+    Boarding,
+}
+
+impl ReviewScope {
+    fn events(&self) -> &[&str] {
+        match self {
+            Self::HailToDepart => &EVENTS,
+            Self::Boarding => &BOARDING_EVENTS,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
@@ -123,6 +142,8 @@ struct Observation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Review {
+    #[serde(default)]
+    scope: ReviewScope,
     video: PathBuf,
     sha256: String,
     reviewer: String,
@@ -133,14 +154,14 @@ struct Review {
     realism: String,
     artifacts: String,
 }
-fn score(observations: &[Observation], frames: usize) -> Result<(usize, bool)> {
-    if observations.len() != EVENTS.len() {
-        return Err("expected seven observations".into());
+fn score(observations: &[Observation], frames: usize, events: &[&str]) -> Result<(usize, bool)> {
+    if observations.len() != events.len() {
+        return Err(format!("expected {} observations", events.len()).into());
     }
     let mut confirmed = 0;
     let mut previous = None;
     let mut ordered = true;
-    for (o, name) in observations.iter().zip(EVENTS) {
+    for (o, &name) in observations.iter().zip(events) {
         if o.event != name || o.evidence.trim().is_empty() {
             return Err("missing event or visual evidence".into());
         }
@@ -159,7 +180,7 @@ fn score(observations: &[Observation], frames: usize) -> Result<(usize, bool)> {
             ),
         }
     }
-    Ok((confirmed, ordered && confirmed == EVENTS.len()))
+    Ok((confirmed, ordered && confirmed == events.len()))
 }
 pub fn review(args: &[String]) -> Result<()> {
     let [path] = args else {
@@ -207,9 +228,11 @@ pub fn review(args: &[String]) -> Result<()> {
         return Err("video decode probe failed".into());
     }
     let frames = std::str::from_utf8(&probe.stdout)?.trim().parse()?;
-    let (confirmed, complete) = score(&r.observations, frames)?;
+    let events = r.scope.events();
+    let (confirmed, complete) = score(&r.observations, frames, events)?;
     println!(
-        "review=manual frames={frames} confirmed={confirmed} total=7 complete_in_order={complete}"
+        "review=manual frames={frames} confirmed={confirmed} total={} complete_in_order={complete}",
+        events.len()
     );
     Ok(())
 }
@@ -229,14 +252,18 @@ mod tests {
                 evidence: "observed in reviewed frames".into(),
             })
             .collect::<Vec<_>>();
-        assert_eq!(score(&observations, 10).unwrap(), (7, true));
+        assert_eq!(score(&observations, 10, &EVENTS).unwrap(), (7, true));
+        assert_eq!(
+            score(&observations[3..], 10, ReviewScope::Boarding.events()).unwrap(),
+            (4, true)
+        );
         observations[3].frame = Some(2);
-        assert_eq!(score(&observations, 10).unwrap(), (7, false));
+        assert_eq!(score(&observations, 10, &EVENTS).unwrap(), (7, false));
         observations[3].status = "unconfirmed".into();
         observations[3].frame = None;
-        assert_eq!(score(&observations, 10).unwrap(), (6, false));
+        assert_eq!(score(&observations, 10, &EVENTS).unwrap(), (6, false));
         observations[4].frame = Some(10);
-        assert!(score(&observations, 10).is_err());
+        assert!(score(&observations, 10, &EVENTS).is_err());
     }
     #[test]
     fn rejects_shared_scene_or_digest_across_splits() {

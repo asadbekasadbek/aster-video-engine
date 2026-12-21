@@ -2,12 +2,13 @@
 // Copyright FerrisMind. Apache-2.0; see reference/LICENSE.
 // Direction-specific weight ownership for the verified LTX 0.9.8 checkpoint.
 // Convolutions use upstream modules. Tiling order and blending follow the pinned backend.
-use candle_core::{DType, IndexOp, Result, Tensor};
+use candle_core::{DType, Device, IndexOp, Result, Tensor};
 use candle_nn::VarBuilder;
 use candle_video::models::ltx_video::vae::{
     AutoencoderKLLtxVideoConfig, DiagonalGaussianDistribution, DownsampleType, LtxVideoDecoder3d,
     LtxVideoEncoder3d,
 };
+use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 enum TilePhase {
@@ -102,7 +103,201 @@ pub struct Half<M> {
     tile_sample_stride_height: usize,
     tile_sample_stride_width: usize,
     tile_sample_stride_num_frames: usize,
+    deterministic_decoder: bool,
 }
+
+#[derive(Default)]
+struct SpatialReuse {
+    tiles: CachedTiles,
+    budget_bytes: usize,
+    computed: usize,
+    reused: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct CachedTiles {
+    tiles: HashMap<(usize, usize), CachedTile>,
+    bytes: usize,
+}
+
+struct CachedTile {
+    input: Vec<u32>,
+    decoded: Tensor,
+    bytes: usize,
+}
+
+fn spatial_geometry(small_tiles: bool) -> (usize, usize) {
+    if small_tiles { (256, 192) } else { (512, 384) }
+}
+
+impl CachedTiles {
+    pub(crate) fn import(
+        mut data: HashMap<String, Tensor>,
+        [b, c, t, h, w]: [usize; 5],
+    ) -> Result<Self> {
+        let (size, stride) = spatial_geometry(matches!(t, 7 | 10));
+        let (size, stride) = (size / 32, stride / 32);
+        let mut result = Self::default();
+        for row in 0..h.div_ceil(stride) {
+            for col in 0..w.div_ceil(stride) {
+                let input = data.remove(&format!("{row}.{col}.input"));
+                let decoded = data.remove(&format!("{row}.{col}.decoded"));
+                match (input, decoded) {
+                    (Some(input), Some(decoded)) => {
+                        let th = size.min(h - row * stride);
+                        let tw = size.min(w - col * stride);
+                        let expected = b * c * t * th * tw;
+                        if input.dims() != [expected]
+                            || input.dtype() != DType::U32
+                            || decoded.dims() != [b, 3, (t - 1) * 8 + 1, th * 32, tw * 32]
+                            || decoded.dtype() != DType::BF16
+                        {
+                            candle_core::bail!("invalid persisted VAE tile");
+                        }
+                        let bytes =
+                            expected * size_of::<u32>() + decoded.elem_count() * size_of::<u16>();
+                        result.bytes += bytes;
+                        result.tiles.insert(
+                            (row, col),
+                            CachedTile {
+                                input: input.to_vec1()?,
+                                decoded,
+                                bytes,
+                            },
+                        );
+                    }
+                    (None, None) => (),
+                    _ => candle_core::bail!("incomplete persisted VAE tile"),
+                }
+            }
+        }
+        if !data.is_empty() {
+            candle_core::bail!("unexpected tensor in persisted VAE tiles");
+        }
+        Ok(result)
+    }
+}
+
+impl SpatialReuse {
+    fn decode(
+        &mut self,
+        position: (usize, usize),
+        input: &Tensor,
+        run: impl FnOnce() -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let bits: Vec<_> = input
+            .contiguous()?
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        if let Some(entry) = self
+            .tiles
+            .tiles
+            .get(&position)
+            .filter(|entry| entry.input == bits)
+        {
+            self.reused += 1;
+            return entry.decoded.to_device(input.device());
+        }
+        self.computed += 1;
+        let decoded = run()?;
+        if let Some(stale) = self.tiles.tiles.remove(&position) {
+            self.tiles.bytes -= stale.bytes;
+        }
+        let bytes =
+            bits.len() * size_of::<u32>() + decoded.elem_count() * decoded.dtype().size_in_bytes();
+        if bytes <= self.budget_bytes - self.tiles.bytes {
+            self.tiles.tiles.insert(
+                position,
+                CachedTile {
+                    input: bits,
+                    decoded: decoded.contiguous()?.to_device(&Device::Cpu)?,
+                    bytes,
+                },
+            );
+            self.tiles.bytes += bytes;
+        }
+        Ok(decoded)
+    }
+}
+
+pub(crate) struct SpatialSession<'a> {
+    decoder: &'a Half<LtxVideoDecoder3d>,
+    time: &'a Tensor,
+    tiles: SpatialReuse,
+    shape: Option<[usize; 5]>,
+}
+
+pub(crate) struct TileCounts {
+    pub computed: usize,
+    pub reused: usize,
+    pub cache_bytes: usize,
+}
+
+impl SpatialSession<'_> {
+    pub(crate) fn restore(&mut self, tiles: CachedTiles) -> Result<()> {
+        if tiles.bytes > self.tiles.budget_bytes {
+            candle_core::bail!("persisted VAE tiles exceed RAM budget");
+        }
+        self.tiles.tiles = tiles;
+        Ok(())
+    }
+
+    pub(crate) fn export(&self) -> Result<HashMap<String, Tensor>> {
+        let mut tensors = HashMap::new();
+        for (&(row, col), entry) in &self.tiles.tiles.tiles {
+            let input = Tensor::from_slice(&entry.input, entry.input.len(), &Device::Cpu)?;
+            tensors.insert(format!("{row}.{col}.input"), input);
+            tensors.insert(format!("{row}.{col}.decoded"), entry.decoded.clone());
+        }
+        Ok(tensors)
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        input: &Tensor,
+        stream_tiles: bool,
+    ) -> Result<(Tensor, TileCounts)> {
+        let (b, c, t, h, w) = input.dims5()?;
+        let shape = [b, c, t, h, w];
+        if input.dtype() != DType::BF16 || !input.device().same_device(self.time.device()) {
+            candle_core::bail!("expected prepared BF16 latents on the decoder device");
+        }
+        if self.shape.is_some_and(|old| old != shape) {
+            candle_core::bail!("spatial revision must keep the latent shape");
+        }
+        let factor = self.decoder.spatial_compression_ratio;
+        if h <= self.decoder.tile_sample_min_height / factor
+            && w <= self.decoder.tile_sample_min_width / factor
+        {
+            candle_core::bail!("spatial revision requires a tiled frame");
+        }
+        self.shape = Some(shape);
+        self.tiles.computed = 0;
+        self.tiles.reused = 0;
+        let decoded = self.decoder.tiled_decode(
+            input,
+            Some(self.time),
+            false,
+            stream_tiles,
+            crate::telemetry::profiling(),
+            Some(&mut self.tiles),
+        )?;
+        Ok((
+            decoded,
+            TileCounts {
+                computed: self.tiles.computed,
+                reused: self.tiles.reused,
+                cache_bytes: self.tiles.tiles.bytes,
+            },
+        ))
+    }
+}
+
 impl<M> Half<M> {
     fn new(
         net: M,
@@ -110,8 +305,7 @@ impl<M> Half<M> {
         vb: VarBuilder,
         small_tiles: bool,
     ) -> Result<Self> {
-        let size = if small_tiles { 256 } else { 512 };
-        let stride = if small_tiles { 192 } else { 384 };
+        let (size, stride) = spatial_geometry(small_tiles);
         Ok(Self {
             net,
             mean: vb.get(c.latent_channels, "latents_mean")?,
@@ -124,6 +318,7 @@ impl<M> Half<M> {
             tile_sample_stride_width: stride,
             tile_sample_min_num_frames: 16,
             tile_sample_stride_num_frames: 8,
+            deterministic_decoder: c.decoder_inject_noise.iter().all(|&noise| !noise),
         })
     }
     fn blend_h(&self, a: &Tensor, b: &Tensor, blend_extent: usize) -> Result<Tensor> {
@@ -386,11 +581,34 @@ impl Half<LtxVideoDecoder3d> {
                 false,
                 stream_tiles,
                 !temporal && crate::telemetry::profiling(),
+                None,
             )
         } else {
             self.net.forward(z, Some(time), false)
         }
     }
+
+    /// Hold one spatial revision of a fixed decoder/timestep. The caller
+    /// supplies fully prepared latent tensors, including decode noise.
+    pub(crate) fn spatial_session<'a>(
+        &'a self,
+        time: &'a Tensor,
+        budget_bytes: usize,
+    ) -> Result<SpatialSession<'a>> {
+        if !self.deterministic_decoder {
+            candle_core::bail!("spatial reuse requires a deterministic VAE decoder");
+        }
+        Ok(SpatialSession {
+            decoder: self,
+            time,
+            tiles: SpatialReuse {
+                budget_bytes,
+                ..Default::default()
+            },
+            shape: None,
+        })
+    }
+
     fn tiled_decode(
         &self,
         z: &Tensor,
@@ -398,6 +616,7 @@ impl Half<LtxVideoDecoder3d> {
         train: bool,
         stream_tiles: bool,
         profile_tiles: bool,
+        mut reuse: Option<&mut SpatialReuse>,
     ) -> Result<Tensor> {
         // python tiled_decode: loops in latent-space, blends/crops in sample-space [file:1]
         let (_b, _c, _t, height, width) = z.dims5()?;
@@ -413,15 +632,19 @@ impl Half<LtxVideoDecoder3d> {
 
         let h_tiles = height.div_ceil(tile_latent_stride_h);
         let w_tiles = width.div_ceil(tile_latent_stride_w);
-        let decode = |row: usize, col: usize, timing: &mut TileTiming| {
-            timing.measure(TilePhase::Decode, || {
-                let i = row * tile_latent_stride_h;
-                let j = col * tile_latent_stride_w;
-                let h_end = (i + tile_latent_min_h).min(height);
-                let w_end = (j + tile_latent_min_w).min(width);
-                let tile = z.i((.., .., .., i..h_end, j..w_end))?;
-                self.net.forward(&tile, temb, train)
-            })
+        let mut decode = |row: usize, col: usize, timing: &mut TileTiming| {
+            let i = row * tile_latent_stride_h;
+            let j = col * tile_latent_stride_w;
+            let h_end = (i + tile_latent_min_h).min(height);
+            let w_end = (j + tile_latent_min_w).min(width);
+            let tile = z.i((.., .., .., i..h_end, j..w_end))?;
+            let mut run =
+                || timing.measure(TilePhase::Decode, || self.net.forward(&tile, temb, train));
+            if let Some(reuse) = reuse.as_deref_mut() {
+                reuse.decode((row, col), &tile, run)
+            } else {
+                run()
+            }
         };
         let mut timing = TileTiming::new(z, profile_tiles);
         let grid = [h_tiles, w_tiles];
@@ -475,7 +698,7 @@ impl Half<LtxVideoDecoder3d> {
 
             let decoded =
                 if tile.dims5()?.3 > tile_latent_min_h || tile.dims5()?.4 > tile_latent_min_w {
-                    self.tiled_decode(&tile, temb, train, false, false)?
+                    self.tiled_decode(&tile, temb, train, false, false, None)?
                 } else {
                     self.net.forward(&tile, temb, train)?
                 };
@@ -527,6 +750,27 @@ impl Half<LtxVideoDecoder3d> {
 mod tests {
     use super::*;
     use candle_core::Device;
+
+    #[test]
+    fn spatial_cache_requires_identical_input_and_honors_budget() -> Result<()> {
+        let old = Tensor::new(&[0.125_f32], &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let new = Tensor::new(&[0.25_f32], &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let mut scope = SpatialReuse {
+            budget_bytes: 6,
+            ..Default::default()
+        };
+        scope.decode((0, 0), &old, || Ok(old.clone()))?;
+        scope.decode((0, 0), &old, || {
+            panic!("equal inputs must skip the decoder")
+        })?;
+        scope.decode((0, 0), &new, || Ok(new.clone()))?;
+        scope.decode((0, 1), &new, || Ok(new.clone()))?;
+        scope.decode((0, 1), &new, || Ok(new.clone()))?;
+        assert_eq!((scope.computed, scope.reused, scope.tiles.bytes), (4, 1, 6));
+        let value = scope.decode((0, 0), &new, || panic!("changed tile should now be cached"))?;
+        assert_eq!(value.to_dtype(DType::F32)?.to_vec1::<f32>()?, [0.25]);
+        Ok(())
+    }
 
     #[test]
     fn spatial_assembly_blends_both_axes_with_clipped_edge_tiles() -> Result<()> {

@@ -1,6 +1,7 @@
 //! 13B Dev two-pass image-conditioned inference; stages mirror the upstream 0.9.8 YAML.
 use super::{
     latent,
+    scene_cache::file_digest,
     transformer::{ForwardInput, LtxVideoTransformer3DModel, Timestep},
     upscaler,
 };
@@ -14,6 +15,7 @@ use candle_video::{
     models::ltx_video::{configs::presets, t2v_pipeline::LtxPipeline},
     utils::deterministic_rng::Pcg32,
 };
+use sha2::Sha256;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -72,6 +74,8 @@ struct Pass<'a> {
     positive: &'a Text,
     negative: &'a Text,
     photo: &'a Path,
+    keyframes: &'a [(quality::Keyframe, [u8; 32])],
+    frames: usize,
     ffmpeg: &'a Path,
     portrait: bool,
     monitor: &'a telemetry::Monitor,
@@ -85,12 +89,23 @@ impl Pass<'_> {
         let (h, w) = if high { (14, 28) } else { (7, 14) };
         let (h, w) = if self.portrait { (w, h) } else { (h, w) };
         let d = self.device;
-        let depth = 7;
+        let depth = (self.frames - 1) / 8 + 1;
         let size = [h * 32, w * 32];
         let mut stage = Instant::now();
         let image = quality::load_image(self.ffmpeg, self.photo, size[0], size[1])?;
         let reference = latent::encode_frame_sized(self.model, &image, d, size)?;
         let reference = LtxPipeline::pack_latents(&reference.to_device(d)?, 1, 1)?;
+        let mut timed = Vec::with_capacity(self.keyframes.len());
+        for (key, digest) in self.keyframes {
+            let image = quality::load_image(self.ffmpeg, &key.image, size[0], size[1])?;
+            if file_digest(&key.image)? != *digest {
+                return Err("keyframe changed during multiscale generation".into());
+            }
+            timed.push((
+                key.frame,
+                latent::encode_frame_sized(self.model, &image, d, size)?,
+            ));
+        }
         telemetry::stage(d, &mut stage, &format!("{scale}_reference"))?;
         self.monitor.set_stage(telemetry::GpuStage::Denoise);
         let config = presets::v0_9_8_dev_13b();
@@ -104,9 +119,21 @@ impl Pass<'_> {
             None => noise,
         };
         let mut x = LtxPipeline::pack_latents(&start, 1, 1)?;
-        let coords = inference::coordinates(depth, h, w, 24, d)?;
+        let mut coords = inference::coordinates(depth, h, w, 24, d)?;
+        let mut extra = None;
+        let mut extra_len = 0;
+        if let Some((tokens, times)) = latent::timed_tokens(&timed, self.frames, [h, w], d)? {
+            extra_len = tokens.dim(1)?;
+            x = Tensor::cat(&[&tokens, &x], 1)?;
+            coords = Tensor::cat(&[times, coords], 1)?;
+            extra = Some(tokens);
+            println!("scale={scale} fixed_keyframe_tokens={extra_len}");
+        }
+        drop(timed);
         let ref_len = h * w;
-        let tail = |x: &Tensor| x.narrow(1, ref_len, (depth - 1) * ref_len);
+        let fixed = extra_len + ref_len;
+        let sequence = extra_len + depth * ref_len;
+        let tail = |x: &Tensor| x.narrow(1, fixed, (depth - 1) * ref_len);
         telemetry::stage(d, &mut stage, &format!("{scale}_dit_setup"))?;
         let profile = telemetry::profiling();
         for (i, &sigma) in schedule.iter().enumerate() {
@@ -114,11 +141,14 @@ impl Pass<'_> {
             let s = f64::from(sigma);
             let ref_noise = rng.randn(reference.shape(), d)?.affine(0.15 * s * s, 0.)?;
             let noisy_ref = (&reference + ref_noise)?;
-            x = Tensor::cat(&[noisy_ref, tail(&x)?], 1)?;
+            x = match &extra {
+                Some(tokens) => Tensor::cat(&[tokens, &noisy_ref, &tail(&x)?], 1)?,
+                None => Tensor::cat(&[noisy_ref, tail(&x)?], 1)?,
+            };
             let input = x.to_dtype(DType::BF16)?;
-            let mut time = vec![sigma * 1000.; depth * ref_len];
-            time[..ref_len].fill(0.);
-            let time = Tensor::from_vec(time, (1, depth * ref_len), d)?;
+            let mut time = vec![sigma * 1000.; sequence];
+            time[..fixed].fill(0.);
+            let time = Tensor::from_vec(time, (1, sequence), d)?;
             let positive_input = ForwardInput {
                 latents: &input,
                 text: &self.positive.0,
@@ -200,7 +230,7 @@ impl Pass<'_> {
             }
             let next = f64::from(schedule.get(i + 1).copied().unwrap_or(0.));
             let updated = (tail(&x)? + tail(&pred)?.affine(next - s, 0.)?)?;
-            x = Tensor::cat(&[x.narrow(1, 0, ref_len)?, updated], 1)?;
+            x = Tensor::cat(&[x.narrow(1, 0, fixed)?, updated], 1)?;
             println!(
                 "scale={} step={}/{} sigma={sigma}",
                 scale,
@@ -218,38 +248,67 @@ impl Pass<'_> {
         }
         telemetry::stage(d, &mut stage, &format!("{scale}_dit"))?;
         self.monitor.set_stage(telemetry::GpuStage::Other);
+        if extra_len > 0 {
+            x = x.narrow(1, extra_len, depth * ref_len)?;
+        }
         Ok(LtxPipeline::unpack_latents(&x, depth, h, w, 1, 1)?)
     }
 }
 
-pub fn generate(
+pub(crate) struct Settings<'a> {
+    pub profile: &'a str,
+    pub reuse_stg_prefix: bool,
+    pub layerwise_guidance: bool,
+}
+
+pub(crate) fn generate(
     prompt: &str,
     models: &Path,
     output: &Path,
     ffmpeg: &Path,
     options: quality::Options<'_>,
-    reuse_stg_prefix: bool,
-    layerwise_guidance: bool,
+    settings: Settings<'_>,
 ) -> Result<()> {
+    let Settings {
+        profile,
+        reuse_stg_prefix,
+        layerwise_guidance,
+    } = settings;
     let quality::Options {
         seed,
         image,
         export,
+        keyframes,
+        native_rgb,
     } = options;
     let photo = image.ok_or("reference image required")?;
     let portrait = export.is_portrait();
-    let (width, height, high_w, high_h) = if portrait {
+    let frames = quality::model_frames(profile);
+    let (mut width, mut height, high_w, high_h) = if portrait {
         (384, 704, 448, 896)
     } else {
         (704, 384, 896, 448)
     };
+    if frames > 49 || native_rgb.is_some() {
+        (width, height) = (high_w, high_h);
+    }
     let spec = VideoSpec {
         width,
         height,
-        frames: 48,
+        frames: frames - 1,
         fps_num: 24,
         fps_den: 1,
     };
+    let keys = keyframes
+        .map(|manifest| quality::read_keyframes(manifest, spec.frames))
+        .transpose()?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|key| {
+            let digest = file_digest(&key.image)?;
+            Ok((key, digest))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let target = export.output_spec(spec)?;
     if !weights::streaming()?
         || output.exists()
@@ -260,8 +319,9 @@ pub fn generate(
     aster_core::planner::validate_prompt(prompt)?;
     let d = Device::new_cuda(0)?;
     let free = crate::prefetch::free_vram(&d)?;
-    if free < 8 * 1024usize.pow(3) {
-        return Err("multiscale requires 8 GiB free GPU memory".into());
+    let required = if frames > 49 { 10 } else { 8 };
+    if free < required * 1024usize.pow(3) {
+        return Err(format!("multiscale requires {required} GiB free GPU memory").into());
     }
     let model = std::env::var_os("ASTER_13B_CHECKPOINT")
         .map(PathBuf::from)
@@ -290,12 +350,13 @@ pub fn generate(
         "b51cbb10b1a7aac6dd1c3b62f0ed908bfd06e0b42d2f3577d43e061361f51dae",
     )?;
     telemetry::stage(&d, &mut verification, "verify_t5")?;
+    let mut tap = quality::rgb_tap(native_rgb)?;
     let mut record = std::fs::File::create_new(output.with_extension("params.txt"))?;
     writeln!(record, "reuse_stg_prefix={reuse_stg_prefix}")?;
     writeln!(record, "layerwise_guidance={layerwise_guidance}")?;
     writeln!(
         record,
-        "profile=reference13b-multiscale-2s\nmodel={}\nupscaler={}\nphoto={}\nprompt={prompt:?}\nnegative_prompt={NEGATIVE}\nseed={seed}\nrng=PCG32\ntext=T5-XXL-Q5_K_M-256\nprompt_enhancement=false\nprecision=BF16\nscheduler=LinearQuadratic30\nlow={}x{} steps=0..26\nhigh={high_w}x{high_h} steps=17..29\nCFG-star=true STG=attention_values rescale=dynamic AdaIN=true\nimage_cond_noise=0.15 decode_timestep=0.05 decode_noise=0.025\noutput={}x{} fps=24 model_frames=49 encoded_frames=48\nh264_crf={}",
+        "profile={profile}\nmodel={}\nupscaler={}\nphoto={}\nprompt={prompt:?}\nnegative_prompt={NEGATIVE}\nseed={seed}\nrng=PCG32\ntext=T5-XXL-Q5_K_M-256\nprompt_enhancement=false\nprecision=BF16\nscheduler=LinearQuadratic30\nlow={}x{} steps=0..26\nhigh={high_w}x{high_h} steps=17..29\nCFG-star=true STG=attention_values rescale=dynamic AdaIN=true\nimage_cond_noise=0.15 decode_timestep=0.05 decode_noise=0.025\noutput={}x{} fps=24 model_frames={frames} encoded_frames={}\nh264_crf={}",
         model.display(),
         up.display(),
         photo.display(),
@@ -303,8 +364,18 @@ pub fn generate(
         high_h / 2,
         target.width,
         target.height,
+        spec.frames,
         export.quality.crf(),
     )?;
+    for (key, digest) in &keys {
+        writeln!(
+            record,
+            "conditioning_keyframe={} image={:?} sha256={:x}",
+            key.frame,
+            key.image,
+            sha2::digest::Output::<Sha256>::from(*digest)
+        )?;
+    }
     let monitor = telemetry::Monitor::start();
     let start = Instant::now();
     let mut stage = start;
@@ -323,6 +394,8 @@ pub fn generate(
         model: &model,
         device: &d,
         photo,
+        keyframes: &keys,
+        frames,
         ffmpeg,
         positive: &positive,
         negative: &negative,
@@ -343,21 +416,29 @@ pub fn generate(
         inference::decode_quality_options(&model, final_latent, &d, &mut rng, true, false, false)?;
     telemetry::stage(&d, &mut stage, "vae_decoder")?;
     monitor.set_stage(telemetry::GpuStage::Other);
-    if video.dims() != [1, 3, 49, high_h, high_w] {
+    if video.dims() != [1, 3, frames, high_h, high_w] {
         return Err("unexpected decoded shape".into());
     }
-    let resized = video
-        .squeeze(0)?
-        .transpose(0, 1)?
-        .contiguous()?
-        .to_dtype(DType::F32)?
-        .upsample_bilinear2d(height, width, false)?
-        .transpose(0, 1)?
-        .unsqueeze(0)?;
+    let resized = if (width, height) == (high_w, high_h) {
+        video
+    } else {
+        video
+            .squeeze(0)?
+            .transpose(0, 1)?
+            .contiguous()?
+            .to_dtype(DType::F32)?
+            .upsample_bilinear2d(height, width, false)?
+            .transpose(0, 1)?
+            .unsqueeze(0)?
+    };
     telemetry::stage(&d, &mut stage, "resize")?;
     mp4::encode_with_options(ffmpeg, output, spec, export, |writer| {
         for i in 0..spec.frames {
-            writer.write_frame(i, &inference::frame_rgb(&resized, i)?)?;
+            let rgb = inference::frame_rgb(&resized, i)?;
+            if let Some(file) = &mut tap {
+                file.write_all(&rgb)?;
+            }
+            writer.write_frame(i, &rgb)?;
         }
         Ok(())
     })?;

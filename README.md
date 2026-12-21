@@ -1,5 +1,7 @@
 # Aster Video Engine — Rust-only research project
 
+**Видео из фото.** Команда [`aster film`](docs/film-ru.md) сохраняет Full HD MP4. Для обычной сцены доступно восстановление деталей на GPU, для цветов на неподвижной камере есть отдельный гибридный режим с направлением ветра.
+
 Goal: build a modular, measurable, cross-platform AI video-generation engine. Development host: Windows, RTX 4070 12 GB VRAM, 64 GB RAM. Rust is the only project implementation language; native GPU drivers, system libraries and model files may be external dependencies. No Python scripts, Python inference servers or Python training pipelines.
 
 ## Обучение после git clone
@@ -44,7 +46,7 @@ Dependencies were explicitly authorized for SafeTensors/serde and Candle CPU. Ex
 ## Success is evidence-based
 An empty skeleton is not a video generator. A complete engine must pass the acceptance tests in SPEC.md. Claims of 1080p, speed, quality, or training are prohibited without reproducible measurements and artifacts.
 
-World architecture includes bounded state/relationships, a restricted taxi CLI planner, conservative change detection and generation policy. Residency checks now gate actual RAM-to-VRAM weight transfers. Optional `--planner taxi-v1` converts replayed events into whole-clip neural text conditioning. Spatial selective compute reuse and neural identity control are not implemented. Revised milestones and evidence are in SPEC/ROADMAP/TASKS.
+World architecture includes bounded state and relationships, a restricted taxi CLI planner, conservative change detection and generation policy. Residency checks gate RAM-to-VRAM weight transfers. Optional `--planner taxi-v1` converts replayed events into whole-clip neural text conditioning. The sequence cache skips identical neural segments. An experimental VAE path reuses unchanged spatial tiles. [Evidence and scope](docs/selective-scene-revision.md)
 
 ## Text scenario CLI (2026-09-23)
 ```powershell
@@ -61,23 +63,28 @@ $env:ASTER_TEST_FFMPEG = 'C:\OSPanel\modules\php\php_8.2\ffmpeg.exe'
 $env:ASTER_TEST_FFPROBE = 'C:\OSPanel\modules\php\php_8.2\ffprobe.exe'
 cargo test -p aster-core --test mp4 --locked --offline -- --ignored --nocapture
 ```
-The residency manager gates weight transfers during component loading; it does not yet manage activation/workspace allocation, T5, or complete tensor lifetimes. Adaptive spatial modes are decision policy only, with neural partial generation disabled.
+The residency manager gates weight transfers during component loading. General spatial policies still fall back to full LTX transformer evaluation for an edited segment.
 
-Experimental `aster sequence` connects world/change decisions to real previous-frame VAE conditioning. Join discontinuity improves in the measured ablation, but door opening, entry and visual identity remain unverified/failed; no transformer compute is saved. See [temporal reference measurements](docs/temporal-reference-benchmark.md).
+Experimental `aster sequence` uses world state to validate real previous-frame VAE conditioning. The opt-in `--cache DIR` and `--edit-event N --edit-prompt TEXT` skip unchanged segments when the complete inputs match. Join discontinuity improved in the reference ablation. Door opening, entry and visual identity still need successful visual evidence. [Temporal reference measurements](docs/temporal-reference-benchmark.md) · [Selective recalculation commands and results](docs/selective-scene-revision.md)
 
 `aster control` adds evidence-gated taxi microtransitions with explicit door/person/vehicle states and nine-frame neural video-prefix conditioning. It retains canonical appearance evidence; visual reviews are external/manual, not an automatic action model. `control-export` assembles only accepted stages. Current trial stops at failed taxi stopping/geometry; full scenario remains incomplete. See [checked interaction report](docs/checked-interaction-benchmark.md).
-# Current priority: one-second visual quality
+# Visual quality controls
 
-Use `aster quality` for bounded real 25-frame LTX trials. See
-[quality comparison](docs/quality-baseline.md) for the reproducible command,
-five generated clips, settings and measurements. The photorealism acceptance
-criterion is **not yet met**. World/action and efficiency work is deferred.
+Use `aster quality` for bounded real LTX trials. The accepted two-second 13B Dev clip provides the quality control for optimization. [Earlier 25-frame comparisons](docs/quality-baseline.md) · [13B Dev baseline](docs/13b-weight-optimization.md)
 
 Windows x64 CPU student training: see [Russian quick start](docs/student-training-ru.md).
 
 Для эксперимента с предзагрузкой на Windows скопируйте [.env.example](.env.example) в .env и запустите генерацию из корня проекта. Настройки RAM и VRAM описаны в [инструкции LTX](integrations/ltx/README.md).
 
 [Локальная проверка моделей-учителей на DAVIS](docs/research-teachers.md)
+
+[Текстовый выбор веточки, покадровые маски и зона смещения](docs/branch-tracking.md)
+
+[Управление изгибом веточки по трём кадрам](docs/branch-motion.md)
+
+[Дисковый кэш локальной правки 2B и полный прогон сцены](docs/selective-scene-revision.md#2026-12-05--кэш-латента-локальной-правки)
+
+[Временные опоры LTX и проверенная посадка в такси](docs/taxi-keyframes.md)
 
 ### Measured 2B performance switches
 
@@ -103,3 +110,7 @@ For multi-block 2B training, matched action comparisons, memory and example conf
 Обе стороны должны быть чётными числами от 2 до 4096. Длинные видео также ограничены общим размером кадров. Вертикальный размер включает вертикальную генерацию. Профиль выбирает внутреннее разрешение модели. Когда оно отличается от запрошенного, FFmpeg масштабирует с сохранением пропорций и обрезает по центру до заданного размера.
 
 `--quality draft` задаёт CRF 28, `standard` — CRF 23 по умолчанию, `high` — CRF 16. Этот параметр управляет сжатием MP4. Выбирайте `--profile` для изменения разрешения модели, числа кадров или перехода на профиль 13B Dev. Размеры модели и MP4 и использованный CRF записываются в файл `.params.txt`.
+
+## Управление движением по геометрии
+
+`aster shot-depth` экспортирует покадровую глубину из плана с камерой, объектами и анимацией. В примере посадки дверь закреплена на кузове, а колёса связаны с перемещением такси. Совместимый нейросетевой бэкенд для этой карты проходит отдельную разработку. [Команда, контрольный MP4 и измерения](docs/shot-control.md)

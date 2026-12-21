@@ -217,6 +217,10 @@ pub(crate) fn decode_quality(
     )
 }
 
+pub(crate) fn quality_small_tiles(latent_frames: usize) -> bool {
+    matches!(latent_frames, 7 | 10 | 13)
+}
+
 pub(crate) fn decode_quality_options(
     model_path: &Path,
     latents: Tensor,
@@ -227,28 +231,18 @@ pub(crate) fn decode_quality_options(
     stream_tiles: bool,
 ) -> Result<Tensor> {
     let config = presets::v0_9_8_distilled_2b();
-    let small_tiles = !temporal_tiling && matches!(latents.dim(2)?, 7 | 10);
+    let small_tiles = !temporal_tiling && quality_small_tiles(latents.dim(2)?);
     let latents = latents.to_device(device)?;
     let noise = rng.randn(latents.shape(), device)?;
-    let latents = if normalized_noise {
-        mix_decode_noise(&latents, &noise)?
-    } else {
-        latents
-    };
-    let prepare = |mean: &Tensor, std: &Tensor| -> candle_core::Result<Tensor> {
-        let latents = LtxPipeline::denormalize_latents(
+    let prepare = |mean: &Tensor, std: &Tensor| {
+        prepare_vae_input(
             &latents,
+            &noise,
             mean,
             std,
             config.vae.scaling_factor as f32,
-        )?;
-        let latents = if normalized_noise {
-            latents
-        } else {
-            mix_decode_noise(&latents, &noise)?
-        }
-        .to_dtype(DType::BF16)?;
-        Ok(latents)
+            normalized_noise,
+        )
     };
     let timestep = Tensor::full(0.05_f32, (1,), device)?.to_dtype(DType::BF16)?;
     let video = if weights::streaming()? {
@@ -284,6 +278,28 @@ pub(crate) fn decode_quality_options(
         .1
     };
     Ok(video)
+}
+
+pub(crate) fn prepare_vae_input(
+    latent: &Tensor,
+    noise: &Tensor,
+    mean: &Tensor,
+    std: &Tensor,
+    scale: f32,
+    normalized_noise: bool,
+) -> candle_core::Result<Tensor> {
+    let latent = if normalized_noise {
+        mix_decode_noise(latent, noise)?
+    } else {
+        latent.clone()
+    };
+    let latent = LtxPipeline::denormalize_latents(&latent, mean, std, scale)?;
+    let latent = if normalized_noise {
+        latent
+    } else {
+        mix_decode_noise(&latent, noise)?
+    };
+    latent.to_dtype(DType::BF16)
 }
 
 /// Pack the selected frame before transfer so a strided view cannot copy the

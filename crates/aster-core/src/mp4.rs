@@ -17,6 +17,12 @@ pub struct RgbFrames<W: Write> {
 }
 
 impl<W: Write> RgbFrames<W> {
+    /// Bytes required by write_frame for one input RGB24 image, before
+    /// resizing and conversion to YUV420p by FFmpeg.
+    pub fn frame_bytes(&self) -> usize {
+        self.bytes
+    }
+
     fn new(output: W, spec: VideoSpec) -> io::Result<Self> {
         spec.frame_bytes()?;
         let bytes = spec
@@ -271,6 +277,8 @@ mod tests {
             fps_den: 1,
         };
         let mut w = RgbFrames::new(Vec::new(), spec).unwrap();
+        assert_eq!(w.frame_bytes(), 12);
+        assert_eq!(spec.frame_bytes().unwrap(), 6); // YUV420
         assert!(w.write_frame(1, &[0; 12]).is_err());
         assert!(w.write_frame(0, &[0; 11]).is_err());
         w.write_frame(0, &[0; 12]).unwrap();
